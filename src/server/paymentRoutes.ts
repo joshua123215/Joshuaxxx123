@@ -690,3 +690,24 @@ paymentRouter.post("/api/platform-status/admin-override", requireAdminAuth, (req
   return res.json({ success: true, stats: platformStats });
 });
 
+export function getPaymentDeliverySummary() {
+  const allTx = Array.from(transactions.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+  const approved = allTx.filter((t) => t.status === "approved");
+  const pending = allTx.filter((t) => t.status === "pending");
+  const rejected = allTx.filter((t) => t.status === "rejected");
+  const totalGhsApproved = approved.reduce((sum, t) => sum + (Number(t.amountGhs) || 0), 0);
+
+  return {
+    totalUsersTracked: platformStats.totalUsers,
+    minUsersForPaywall: platformStats.minUsersForPaywall,
+    adminOverridePaywall: platformStats.adminOverridePaywall,
+    totalTransactions: allTx.length,
+    approvedCount: approved.length,
+    pendingCount: pending.length,
+    rejectedCount: rejected.length,
+    totalGhsApproved,
+    recentTransactions: allTx.slice(0, 50),
+  };
+}

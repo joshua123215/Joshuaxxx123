@@ -21,3 +21,7 @@ services:
         sync: false
       - key: PAYSTACK_SECRET_KEY
         sync: false
+      - key: OFFLINEFLIX_PROVIDER_TOKEN
+        sync: false
+      - key: OFFLINEFLIX_DB_PATH
+        sync: false

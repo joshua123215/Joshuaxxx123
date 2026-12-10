@@ -8,17 +8,34 @@ import ffmpegStatic from "ffmpeg-static";
 import Parser from "rss-parser";
 import { GoogleGenAI } from "@google/genai";
 import helmet from "helmet";
-import { paymentRouter } from "./src/server/paymentRoutes.js";
-import { automationRouter } from "./src/server/automationRoutes.js";
+import { paymentRouter, getPaymentDeliverySummary } from "./src/server/paymentRoutes.js";
+import { automationRouter, getAutomationDeliverySummary } from "./src/server/automationRoutes.js";
+import { offlineflixRouter } from "./src/server/offlineflixRoutes.js";
 import {
   isSafePublicUrl,
   blockSensitiveFileRequests,
   apiGeneralLimiter,
   proxyLimiter,
   aiGenerationLimiter,
+  requireAdminAuth,
   logSecurityEvent,
   sanitizeString
 } from "./src/server/security.js";
+import {
+  recordPageVisit,
+  recordApiRequest,
+  recordNewsDelivery,
+  recordNewsSearchDelivery,
+  recordMovieCatalogDelivery,
+  recordMovieLookup,
+  recordMovieTrailerLookup,
+  recordMovieRecommendations,
+  recordMovieDownload,
+  recordDriveSaveInitiated,
+  recordImageProxied,
+  recordPromoCopyGenerated,
+  getDeliveryStats
+} from "./src/server/deliveryStats.js";
 
 const app = express();
 const isProd = process.env.NODE_ENV === "production";
@@ -95,9 +112,16 @@ app.use((req, res, next) => {
   );
   if (
     req.path.startsWith("/api/drive") ||
-    req.path.startsWith("/api/automation/admin")
+    req.path.startsWith("/api/automation/admin") ||
+    req.path.startsWith("/api/admin") ||
+    req.path.startsWith("/api/offlineflix")
   ) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  }
+  if (req.path.startsWith("/api/")) {
+    recordApiRequest();
+  } else if (req.method === "GET" && (req.path === "/" || req.path === "/index.html")) {
+    recordPageVisit();
   }
   next();
 });
@@ -117,6 +141,7 @@ app.use(express.json({ limit: "1mb" }));
 app.use(express.static("public", { dotfiles: "deny", index: false }));
 app.use(paymentRouter);
 app.use(automationRouter);
+app.use(offlineflixRouter);
 
 let ai: GoogleGenAI | null = null;
 if (process.env.GEMINI_API_KEY) {
@@ -140,6 +165,7 @@ app.post("/api/recommend-movies", async (req, res) => {
     const resultText = response.text;
     if (resultText) {
        const titles = JSON.parse(resultText);
+       recordMovieRecommendations(Array.isArray(titles) ? titles.length : 1);
        res.json({ titles });
     } else {
        res.status(500).json({ error: "No response from Gemini" });
@@ -155,6 +181,7 @@ app.post("/api/recommend-movies", async (req, res) => {
 
 app.post("/api/generate-promo-copy", async (req, res) => {
   try {
+    recordPromoCopyGenerated();
     const { targetAudience, campaignTheme } = req.body || {};
     if (!ai) {
       return res.json({
@@ -255,6 +282,38 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
+app.get("/api/admin/delivery-stats", requireAdminAuth, (_req, res) => {
+  const allDriveJobs = Array.from(driveSaveJobs.values()).sort((a, b) => b.createdAt - a.createdAt);
+  const driveSummary = {
+    total: allDriveJobs.length,
+    completed: allDriveJobs.filter((j) => j.status === "completed").length,
+    active: allDriveJobs.filter((j) =>
+      j.status === "queued" || j.status === "downloading" || j.status === "transcoding" || j.status === "uploading"
+    ).length,
+    failed: allDriveJobs.filter((j) => j.status === "failed").length,
+    cancelled: allDriveJobs.filter((j) => j.status === "cancelled").length,
+    recentJobs: allDriveJobs.slice(0, 15).map((j) => ({
+      jobId: j.jobId,
+      title: j.title,
+      quality: j.quality,
+      status: j.status,
+      progressPercent: j.progressPercent,
+      targetFileName: j.targetFileName,
+      createdAt: j.createdAt,
+      updatedAt: j.updatedAt,
+    })),
+  };
+
+  res.json({
+    generatedAt: new Date().toISOString(),
+    serverUptimeSec: Math.round(process.uptime()),
+    delivery: getDeliveryStats(),
+    drive: driveSummary,
+    payments: getPaymentDeliverySummary(),
+    automation: getAutomationDeliverySummary(),
+  });
+});
+
 app.get("/api/proxy-image", async (req, res) => {
   try {
     const imageUrl = req.query.url as string;
@@ -287,6 +346,7 @@ app.get("/api/proxy-image", async (req, res) => {
     }
     const buffer = Buffer.from(arrayBuffer);
     
+    recordImageProxied();
     res.set('Content-Type', response.headers.get('content-type') || 'image/jpeg');
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     res.set('Cache-Control', 'public, max-age=86400');
@@ -1527,6 +1587,7 @@ app.post("/api/drive/save-movie", async (req, res) => {
       overwriteExistingFileId,
     });
 
+    recordDriveSaveInitiated();
     return res.json({
       status: "started",
       jobId,
@@ -1567,6 +1628,7 @@ app.get("/api/download-file", async (req, res) => {
       logSecurityEvent("SSRF_BLOCKED_DOWNLOAD", { url: fileUrl, ip: req.ip }, "warn");
       return res.status(400).send("Prohibited or invalid target URL.");
     }
+    recordMovieDownload();
 
     const isTorrent = filename.toLowerCase().endsWith(".torrent") || fileUrl.toLowerCase().includes(".torrent");
 
@@ -1726,6 +1788,7 @@ app.get("/api/proxy-apibay", async (req, res) => {
     }
     const response = await fetch(`https://apibay.org/q.php?q=${encodeURIComponent(q)}`);
     const data = await response.json();
+    recordMovieLookup();
     res.json(data);
   } catch (error) {
     console.error("Error proxying apibay:", error);
@@ -1742,6 +1805,7 @@ app.get("/api/proxy-yts", async (req, res) => {
     }
     const response = await fetch(`https://movies-api.accel.li/api/v2/movie_details.json?imdb_id=${encodeURIComponent(imdbId)}`);
     const data = await response.json();
+    recordMovieLookup();
     res.json(data);
   } catch (error) {
     console.error("Error proxying yts:", error);
@@ -1765,6 +1829,7 @@ app.get("/api/movies/recent", async (req, res) => {
       );
       data.data.movies = (englishMovies.length > 0 ? englishMovies : data.data.movies).slice(0, 24);
     }
+    recordMovieCatalogDelivery(Array.isArray(data?.data?.movies) ? data.data.movies.length : 0);
     res.json(data);
   } catch (error) {
     console.error("Error proxying movies api:", error);
@@ -1863,6 +1928,7 @@ app.get("/api/movies/trailer", async (req, res) => {
     }
 
     if (resolvedId) {
+      recordMovieTrailerLookup();
       return res.json({
         videoId: resolvedId,
         embedUrl: `https://www.youtube.com/embed/${resolvedId}?autoplay=1&rel=0&modestbranding=1&hl=en&cc_lang_pref=en`,
@@ -1936,7 +2002,9 @@ app.get("/api/search-news", async (req, res) => {
       (item.source && item.source.toLowerCase().includes(q))
     );
     
-    res.json(results.sort((a,b) => b.timestamp - a.timestamp).slice(0, 50));
+    const finalSearchResults = results.sort((a,b) => b.timestamp - a.timestamp).slice(0, 50);
+    recordNewsSearchDelivery(finalSearchResults.length);
+    res.json(finalSearchResults);
   } catch (error) {
     console.error("Error searching news:", error);
     res.status(500).send("Error searching news");
@@ -2061,6 +2129,7 @@ app.get("/api/news", async (req, res) => {
       isTopStory: category === "Top Stories" ? index < 5 : index < 3
     }));
 
+    recordNewsDelivery(String(category), finalItems.length);
     res.json(finalItems);
   } catch (error) {
     console.error("RSS API Error:", error);

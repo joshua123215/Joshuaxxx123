@@ -132,6 +132,44 @@ async function runAudit() {
     });
     assert(authAdmin.statusCode === 200, "Check 09: Authorized admin (joshuaocansey731@gmail.com) is granted access (200)");
 
+    const unauthDelivery = await makeRequest({
+      hostname: 'localhost',
+      port: 3000,
+      path: '/api/admin/delivery-stats',
+      method: 'GET'
+    });
+    assert(unauthDelivery.statusCode === 403, "Check 09: Unauthenticated request to /api/admin/delivery-stats is blocked (403)");
+
+    const authDelivery = await makeRequest({
+      hostname: 'localhost',
+      port: 3000,
+      path: '/api/admin/delivery-stats',
+      method: 'GET',
+      headers: {
+        'x-admin-email': 'joshuaocansey731@gmail.com'
+      }
+    });
+    assert(authDelivery.statusCode === 200, "Check 09: Authorized admin can read /api/admin/delivery-stats (200)");
+
+    const unauthOfflineFlixAdmin = await makeRequest({
+      hostname: 'localhost',
+      port: 3000,
+      path: '/api/offlineflix/admin/movies',
+      method: 'GET',
+      headers: {
+        'x-admin-email': 'joshuaocansey731@gmail.com'
+      }
+    });
+    assert(unauthOfflineFlixAdmin.statusCode === 401, "Check 09: Forged x-admin-email without Bearer JWT is rejected on /api/offlineflix/admin/movies (401)");
+
+    const unauthOfflineFlixManifest = await makeRequest({
+      hostname: 'localhost',
+      port: 3000,
+      path: '/api/offlineflix/manifest',
+      method: 'GET'
+    });
+    assert(unauthOfflineFlixManifest.statusCode === 401 || unauthOfflineFlixManifest.statusCode === 503, "Check 09: Unauthenticated /api/offlineflix/manifest is rejected (401/503)");
+
     // 4. Bonus B2: SSRF Protection
     const ssrfLocalhost = await makeRequest({
       hostname: 'localhost',

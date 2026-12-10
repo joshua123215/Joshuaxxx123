@@ -293,6 +293,7 @@ export function blockSensitiveFileRequests(req: Request, res: Response, next: Ne
     urlPath === "/security_map.md" ||
     urlPath === "/security_report.md" ||
     urlPath === "/security_review.md" ||
+    urlPath === "/offlineflix_provider.md" ||
     (urlPath === "/firebase-applet-config.json" && (isProd || !isViteTransformQuery))
   ) {
     logSecurityEvent("INTERNAL_FILE_PROBE_BLOCKED", { path: req.path, ip: req.ip }, "warn");

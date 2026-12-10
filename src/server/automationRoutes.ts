@@ -3290,3 +3290,42 @@ automationRouter.get("/api/automation/music-preview", (req: Request, res: Respon
   }
 });
 
+export function getAutomationDeliverySummary() {
+  const allJobs = Array.from(jobs.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+  const completedVideos = allJobs.filter((j) => j.status === "COMPLETED").length;
+  const failedVideos = allJobs.filter((j) => j.status === "FAILED").length;
+  const activeVideos = allJobs.filter(
+    (j) => j.status !== "COMPLETED" && j.status !== "FAILED"
+  ).length;
+  const totalBytesRendered = allJobs.reduce(
+    (sum, j) => sum + (Number(j.fileSizeBytes) || 0),
+    0
+  );
+
+  return {
+    totalAccounts: accounts.size,
+    totalSchedules: schedules.size,
+    activeAutoSchedules: Array.from(schedules.values()).filter((s) => s.enabled).length,
+    totalJobs: allJobs.length,
+    completedVideos,
+    failedVideos,
+    activeVideos,
+    totalRenderedMb: Math.round(totalBytesRendered / (1024 * 1024)),
+    totalVoiceCharactersUsed: adminVoiceSettings.totalVoiceCharactersUsed || 0,
+    totalVoiceApiCalls: adminVoiceSettings.totalVoiceApiCalls || 0,
+    totalVoiceCacheHits: adminVoiceSettings.totalVoiceCacheHits || 0,
+    recentJobs: allJobs.slice(0, 20).map((j) => ({
+      id: j.id,
+      userEmail: j.userEmail,
+      category: j.category,
+      platform: j.platform,
+      status: j.status,
+      title: j.title || j.customTopic || `${j.category} Video`,
+      durationSec: j.durationSec || j.targetDurationSec,
+      fileSizeBytes: j.fileSizeBytes || 0,
+      createdAt: j.createdAt,
+    })),
+  };
+}
