@@ -3,6 +3,7 @@ import { X, Mail, Lock, AlertCircle } from 'lucide-react';
 import { 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword, 
+  sendPasswordResetEmail,
   signInWithPopup, 
   signInWithRedirect,
   getRedirectResult,
@@ -29,10 +30,12 @@ function formatAuthError(err: any): string | null {
       return null;
     case 'auth/popup-blocked':
       return 'The sign-in popup was blocked by your browser. Please allow popups or use Email & Password below.';
-    case 'auth/unauthorized-domain':
-      return `Google Sign-In is not enabled for ${typeof window !== 'undefined' ? window.location.hostname : 'this domain'} yet. Please use Email & Password below, or add this domain in Firebase Auth settings.`;
+    case 'auth/unauthorized-domain': {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      return `Google Sign-In is blocked because "${host}" is not listed under Firebase Console → Authentication → Settings → Authorized domains.`;
+    }
     case 'auth/operation-not-allowed':
-      return 'This sign-in method is not enabled in Firebase Authentication settings. Please try Google Sign-In or enable Email/Password in Firebase Console.';
+      return 'Email/Password sign-in is disabled in Firebase Console → Authentication → Sign-in method. Please enable it or use Google Sign-In.';
     case 'auth/user-not-found':
       return 'No account exists with this email. Please check your spelling or sign up.';
     case 'auth/wrong-password':
@@ -60,6 +63,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -122,6 +126,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setInfoMessage(null);
     setLoading(true);
 
     try {
@@ -141,8 +146,29 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
     }
   };
 
+  const handleForgotPassword = async () => {
+    setError(null);
+    setInfoMessage(null);
+    const trimmed = email.trim();
+    if (!trimmed) {
+      setError('Enter your email address above first, then tap "Forgot password?".');
+      return;
+    }
+    setLoading(true);
+    try {
+      await sendPasswordResetEmail(auth, trimmed);
+      setInfoMessage(`Password reset email sent to ${trimmed}. Check your inbox or spam folder.`);
+    } catch (err: any) {
+      const formatted = formatAuthError(err);
+      if (formatted) setError(formatted);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     setError(null);
+    setInfoMessage(null);
     setLoading(true);
     try {
       const userCredential = await signInWithPopup(auth, googleProvider);
@@ -202,9 +228,15 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
 
         <div className="p-6">
           {error && (
-            <div className="mb-4 p-3 bg-red-500/10 border border-red-500/20 text-red-400 text-sm rounded-xl flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+            <div className="mb-4 p-3 bg-red-500/10 border border-red-500/20 text-red-400 text-sm rounded-xl flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {infoMessage && (
+            <div className="mb-4 p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-sm rounded-xl">
+              {infoMessage}
             </div>
           )}
 
@@ -225,7 +257,19 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
             </div>
 
             <div className="space-y-1">
-              <label className="text-sm font-medium text-gray-400 pl-1">Password</label>
+              <div className="flex items-center justify-between px-1">
+                <label className="text-sm font-medium text-gray-400">Password</label>
+                {!isSignUp && (
+                  <button
+                    type="button"
+                    onClick={handleForgotPassword}
+                    disabled={loading}
+                    className="text-xs text-blue-400 hover:text-blue-300 font-medium cursor-pointer"
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
               <div className="relative">
                 <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500" />
                 <input 
@@ -242,7 +286,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
             <button 
               type="submit"
               disabled={loading}
-              className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 rounded-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 rounded-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {loading ? 'Please wait...' : isSignUp ? 'Sign Up' : 'Sign In'}
             </button>
@@ -257,7 +301,7 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
           <button 
             onClick={handleGoogleSignIn}
             disabled={loading}
-            className="w-full flex items-center justify-center gap-3 bg-white hover:bg-gray-100 text-black font-semibold py-3 rounded-xl transition-all disabled:opacity-50"
+            className="w-full flex items-center justify-center gap-3 bg-white hover:bg-gray-100 text-black font-semibold py-3 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
           >
             <svg className="w-5 h-5" viewBox="0 0 24 24">
               <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
@@ -271,8 +315,9 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
           <p className="mt-6 text-center text-sm text-gray-400">
             {isSignUp ? 'Already have an account?' : "Don't have an account?"}{' '}
             <button 
-              onClick={() => setIsSignUp(!isSignUp)}
-              className="text-blue-500 hover:text-blue-400 font-medium transition-colors"
+              type="button"
+              onClick={() => { setIsSignUp(!isSignUp); setError(null); setInfoMessage(null); }}
+              className="text-blue-500 hover:text-blue-400 font-medium transition-colors cursor-pointer"
             >
               {isSignUp ? 'Sign In' : 'Sign Up'}
             </button>

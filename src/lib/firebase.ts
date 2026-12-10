@@ -16,9 +16,7 @@ const databaseId = (firebaseConfig as Record<string, any>).firestoreDatabaseId;
 export const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
 
 export const googleProvider = new GoogleAuthProvider();
-SCOPES.forEach((scope) => googleProvider.addScope(scope));
 googleProvider.setCustomParameters({
-  login_hint: DEFAULT_GOOGLE_DRIVE_EMAIL,
   prompt: 'select_account',
 });
 
