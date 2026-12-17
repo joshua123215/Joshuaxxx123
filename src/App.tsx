@@ -27,19 +27,20 @@ const PromoPosterStudio = React.lazy(() => import('./components/PromoPosterStudi
 
 
 export default function App() {
-  const [currentView, setCurrentView] = useState(() => {
-    const hash = window.location.hash;
+  const resolveViewFromHash = (hash: string) => {
     if (hash === '#promo' || hash === '#promotion') return 'promo';
     if (hash === '#automation') return 'automation';
-    if (hash === '#movies') return 'movies';
-    if (hash === '#adfree') return 'adfree';
+    if (hash === '#movies' || hash.startsWith('#movies?')) return 'movies';
+    if (hash === '#adfree' || hash.startsWith('#adfree?')) return 'adfree';
     if (hash === '#explore') return 'explore';
     if (hash === '#saved') return 'saved';
     if (hash === '#profile') return 'profile';
     if (hash === '#search') return 'search';
     if (hash === '#admin') return 'admin';
     return 'news';
-  });
+  };
+
+  const [currentView, setCurrentView] = useState(() => resolveViewFromHash(window.location.hash));
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
@@ -82,13 +83,28 @@ export default function App() {
 
   useEffect(() => {
     if (currentView && currentView !== 'news' && currentView !== 'article') {
-      window.location.hash = currentView;
+      const currentHash = window.location.hash;
+      const preservesParams =
+        (currentView === 'movies' && currentHash.startsWith('#movies?')) ||
+        (currentView === 'adfree' && currentHash.startsWith('#adfree?'));
+      if (!preservesParams && currentHash !== `#${currentView}`) {
+        window.location.hash = currentView;
+      }
     } else if (currentView === 'news' && !window.location.hash.startsWith('#category=')) {
       if (window.location.hash) {
         history.replaceState(null, '', window.location.pathname + window.location.search);
       }
     }
   }, [currentView]);
+
+  useEffect(() => {
+    const handleHashChange = () => {
+      const nextView = resolveViewFromHash(window.location.hash);
+      setCurrentView(nextView);
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
 
   useEffect(() => {
     const handleNavigate = (e: any) => setCurrentView(e.detail);

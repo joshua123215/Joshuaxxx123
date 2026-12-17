@@ -13,7 +13,11 @@ import {
   FileJson,
   SearchCheck,
   Lock,
+  Copy,
+  Check,
+  Link2,
 } from 'lucide-react';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface OfflineFlixMovieEntry {
   id: string;
@@ -74,7 +78,18 @@ export default function OfflineFlixAdminPanel() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showManifestJson, setShowManifestJson] = useState(false);
+  const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const handleCopyMovieLink = async (url: string, key: string) => {
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setCopiedLinkKey(key);
+      setTimeout(() => {
+        setCopiedLinkKey((curr) => (curr === key ? null : curr));
+      }, 2500);
+    }
+  };
 
   const [formState, setFormState] = useState({
     id: '',
@@ -508,6 +523,31 @@ export default function OfflineFlixAdminPanel() {
                   ID: <span className="font-mono text-gray-300">{m.id}</span> · {m.language} · {m.videoFormat.toUpperCase()} ·{' '}
                   {m.fileSizeBytes ? `${Math.round(m.fileSizeBytes / (1024 * 1024))} MB` : 'Size pending probe'}
                 </p>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 pt-1">
+                  <div className="flex items-center gap-1.5 flex-1 min-w-0 bg-black/50 border border-white/10 rounded-lg px-2 py-1">
+                    <Link2 className="w-3 h-3 text-indigo-400 flex-shrink-0" />
+                    <input
+                      type="text"
+                      readOnly
+                      value={m.mediaSourceUrl}
+                      onFocus={(e) => e.currentTarget.select()}
+                      aria-label={`Movie source link for ${m.title}`}
+                      className="flex-1 min-w-0 bg-transparent text-[11px] text-gray-300 font-mono focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyMovieLink(m.mediaSourceUrl, `src-${m.id}`)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 flex-shrink-0 cursor-pointer transition-colors ${
+                      copiedLinkKey === `src-${m.id}`
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-indigo-600/25 hover:bg-indigo-600 text-indigo-200 hover:text-white border border-indigo-500/35'
+                    }`}
+                  >
+                    {copiedLinkKey === `src-${m.id}` ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedLinkKey === `src-${m.id}` ? 'Copied!' : 'Copy Link'}</span>
+                  </button>
+                </div>
                 {!m.acquisitionEligibility.eligible && m.acquisitionEligibility.reasons.length > 0 && (
                   <p className="text-[11px] text-amber-300">
                     Blocked: {m.acquisitionEligibility.reasons.join(' · ')}
