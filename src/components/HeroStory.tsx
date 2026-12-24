@@ -40,6 +40,8 @@ export default function HeroStory({ story, onClick }: HeroStoryProps) {
         <img 
           src={story.image || `/api/og-image?url=${encodeURIComponent(story.link || "")}`} 
           alt={story.title}
+          decoding="async"
+          fetchPriority="high"
           className="absolute inset-0 w-full h-full object-cover transform group-hover:scale-105 transition-transform duration-700"
           onError={(e) => { e.currentTarget.style.display = 'none'; }}
         />

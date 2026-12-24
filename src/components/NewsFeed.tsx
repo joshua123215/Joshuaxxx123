@@ -69,12 +69,23 @@ export default function NewsFeed({ newsItems, isLoading, hasError, onArticleClic
           </div>
         </div>
 
-        {isLoading ? (
-          <div className="flex flex-col items-center justify-center py-32 space-y-4">
-            <Loader2 className="w-10 h-10 text-blue-500 animate-spin" />
-            <p className="text-gray-400 font-medium">Fetching latest {activeCategory.toLowerCase()}...</p>
+        {isLoading && filteredNews.length === 0 ? (
+          <div className="space-y-8 animate-pulse" aria-label="Loading stories">
+            <div className="w-full h-[380px] sm:h-[460px] rounded-3xl bg-[#1a1a1a] border border-white/5" />
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {[0, 1, 2, 3, 4, 5].map((idx) => (
+                <div key={idx} className="bg-[#1a1a1a] rounded-3xl overflow-hidden border border-white/5">
+                  <div className="h-56 bg-white/5" />
+                  <div className="p-6 space-y-3">
+                    <div className="h-3 w-28 bg-white/10 rounded" />
+                    <div className="h-5 w-full bg-white/10 rounded" />
+                    <div className="h-5 w-3/4 bg-white/10 rounded" />
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-        ) : hasError ? (
+        ) : hasError && filteredNews.length === 0 ? (
           <div className="text-center py-20 bg-[#1a1a1a] rounded-3xl border border-white/5">
             <p className="text-gray-400 text-lg">Unable to load stories</p>
             <button onClick={onRefresh} className="mt-4 px-6 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold transition-colors">Try Again</button>
@@ -116,17 +127,21 @@ export default function NewsFeed({ newsItems, isLoading, hasError, onArticleClic
             <div>
               <h3 className="text-xl font-bold text-white mb-6 border-b border-white/10 pb-4">Latest News</h3>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {latestNews.map((item) => (
+                {latestNews.map((item, idx) => {
+                  const cardImageSrc = item.image || (item.link && idx < 6 ? `/api/og-image?url=${encodeURIComponent(item.link)}` : '');
+                  return (
                   <article 
                     key={item.id}
                     onClick={() => onArticleClick(item)}
                     className="bg-[#1a1a1a] rounded-3xl overflow-hidden shadow-lg border border-white/5 hover:border-white/20 transition-all duration-300 cursor-pointer flex flex-col group h-full"
                   >
                     <div className="relative h-56 overflow-hidden bg-gradient-to-br from-gray-800 to-[#0a0a0a]">
-                      {(item.image || item.link) ? (
+                      {cardImageSrc ? (
                         <img
-                          src={item.image || `/api/og-image?url=${encodeURIComponent(item.link || "")}`}
+                          src={cardImageSrc}
                           alt={item.title}
+                          loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
                           onError={(e) => { e.currentTarget.style.display = 'none'; }}
                         />
@@ -203,7 +218,8 @@ export default function NewsFeed({ newsItems, isLoading, hasError, onArticleClic
                       </div>
                     </div>
                   </article>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

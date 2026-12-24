@@ -8,6 +8,7 @@ import ffmpegStatic from "ffmpeg-static";
 import Parser from "rss-parser";
 import { GoogleGenAI } from "@google/genai";
 import helmet from "helmet";
+import compression from "compression";
 import { paymentRouter, getPaymentDeliverySummary } from "./src/server/paymentRoutes.js";
 import { automationRouter, getAutomationDeliverySummary } from "./src/server/automationRoutes.js";
 import { offlineflixRouter } from "./src/server/offlineflixRoutes.js";
@@ -41,6 +42,23 @@ const app = express();
 const isProd = process.env.NODE_ENV === "production";
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
+
+// Compress JSON, HTML, CSS, and JS responses (skip binary media streams)
+app.use(
+  compression({
+    threshold: 1024,
+    filter: (req, res) => {
+      if (
+        req.path.startsWith("/api/download-file") ||
+        req.path.startsWith("/api/offlineflix/media") ||
+        req.path.startsWith("/api/proxy-image")
+      ) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
+  })
+);
 
 // Check 14: Security Headers (CSP, X-Frame-Options, Permissions-Policy, HSTS)
 app.use(
@@ -138,7 +156,13 @@ app.use("/api/recommend-movies", aiGenerationLimiter);
 app.use("/api/generate-promo-copy", aiGenerationLimiter);
 
 app.use(express.json({ limit: "1mb" }));
-app.use(express.static("public", { dotfiles: "deny", index: false }));
+app.use(
+  express.static("public", {
+    dotfiles: "deny",
+    index: false,
+    maxAge: isProd ? "7d" : 0,
+  })
+);
 app.use(paymentRouter);
 app.use(automationRouter);
 app.use(offlineflixRouter);
@@ -2012,6 +2036,52 @@ app.get("/api/search-news", async (req, res) => {
 });
 
 
+// In-memory cache for /api/og-image to prevent repeated scraping of external article HTML
+const ogImageCache = new Map<string, { url: string | null; expiresAt: number }>();
+const OG_HIT_TTL_MS = 60 * 60 * 1000;
+const OG_MISS_TTL_MS = 10 * 60 * 1000;
+
+function extractOgImageFromHtml(html: string, baseUrl: string): string | null {
+  const patterns = [
+    /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+    /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i,
+  ];
+  for (const re of patterns) {
+    const match = html.match(re);
+    if (match?.[1]) {
+      try {
+        const resolved = new URL(match[1], baseUrl).toString();
+        if (isSafePublicUrl(resolved).safe) return resolved;
+      } catch {
+        // ignore invalid URL
+      }
+    }
+  }
+  return null;
+}
+
+async function readHeadChunk(response: globalThis.Response, maxBytes = 65536): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let result = "";
+  let bytesRead = 0;
+  try {
+    while (bytesRead < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      bytesRead += value.byteLength;
+      result += decoder.decode(value, { stream: true });
+      if (result.includes("</head>")) break;
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return result + decoder.decode();
+}
+
 // Endpoint to fetch og:image for articles that don't provide an image in their RSS feed
 app.get('/api/og-image', async (req, res) => {
   try {
@@ -2027,55 +2097,84 @@ app.get('/api/og-image', async (req, res) => {
       return res.status(400).send("Prohibited or invalid target URL.");
     }
 
+    const cached = ogImageCache.get(targetUrl);
+    if (cached && cached.expiresAt > Date.now()) {
+      if (cached.url) {
+        res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=3600");
+        return res.redirect(302, cached.url);
+      }
+      res.setHeader("Cache-Control", "public, max-age=600");
+      return res.status(404).send('No image found');
+    }
+
     const response = await safeFetchPublicUrl(targetUrl, {
-       timeoutMs: 6000,
+       timeoutMs: 4500,
        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
     });
-    const html = await response.text();
-    
-    let ogMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
-    if (!ogMatch) {
-       ogMatch = html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+    const html = await readHeadChunk(response, 65536);
+    const imgUrl = extractOgImageFromHtml(html, targetUrl);
+
+    // Keep cache bounded
+    if (ogImageCache.size > 500) {
+      const firstKey = ogImageCache.keys().next().value;
+      if (firstKey) ogImageCache.delete(firstKey);
     }
-    if (!ogMatch) {
-       ogMatch = html.match(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i);
+
+    if (imgUrl) {
+       ogImageCache.set(targetUrl, { url: imgUrl, expiresAt: Date.now() + OG_HIT_TTL_MS });
+       res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=3600");
+       return res.redirect(302, imgUrl);
     }
-    if (!ogMatch) {
-       ogMatch = html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i);
-    }
-    
-    if (ogMatch && ogMatch[1]) {
-       const imgUrl = new URL(ogMatch[1], targetUrl).toString();
-       const imgSafety = isSafePublicUrl(imgUrl);
-       if (!imgSafety.safe) {
-         return res.status(400).send("Prohibited image URL");
-       }
-       return res.redirect(imgUrl);
-    }
-    
+
+    ogImageCache.set(targetUrl, { url: null, expiresAt: Date.now() + OG_MISS_TTL_MS });
+    res.setHeader("Cache-Control", "public, max-age=600");
     return res.status(404).send('No image found');
   } catch (error) {
-    res.status(500).send('Error fetching og:image');
+    res.status(502).send('Error fetching og:image');
   }
 });
 
-app.get("/api/news", async (req, res) => {
-  try {
-    const category = (req.query.category) || "Top Stories";
-    const feedsToFetch = CATEGORY_FEEDS[category] || CATEGORY_FEEDS["Top Stories"];
-    
+// In-memory Stale-While-Revalidate cache for /api/news
+const NEWS_CACHE_FRESH_MS = 3 * 60 * 1000;
+const NEWS_CACHE_STALE_MS = 30 * 60 * 1000;
+const newsCache = new Map<string, { items: any[]; fetchedAt: number }>();
+const inFlightNewsFetches = new Map<string, Promise<any[]>>();
+
+function cleanSummaryText(raw: string, maxLen = 260): string {
+  const plain = String(raw || "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (plain.length <= maxLen) return plain;
+  return plain.slice(0, maxLen).trimEnd() + "...";
+}
+
+async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
+  const existing = inFlightNewsFetches.get(category);
+  if (existing) return existing;
+
+  const feedsToFetch = CATEGORY_FEEDS[category] || CATEGORY_FEEDS["Top Stories"];
+
+  const job = (async () => {
     const feedPromises = feedsToFetch.map(async (feedConfig) => {
       try {
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Feed timeout')), 5000));
-        const feed = await Promise.race([parser.parseURL(feedConfig.url), timeoutPromise]);
-        
-        return feed.items.slice(0, 20).map((item) => {
-          let imageUrl = null;
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Feed timeout')), 6500)
+        );
+        const feed: any = await Promise.race([parser.parseURL(feedConfig.url), timeoutPromise]);
+
+        return (feed.items || []).slice(0, 18).map((item: any) => {
+          let imageUrl: string | null = null;
           if (item.media && item.media.$ && item.media.$.url) {
             imageUrl = item.media.$.url;
           } else if (item.mediaContent && item.mediaContent.$ && item.mediaContent.$.url) {
             imageUrl = item.mediaContent.$.url;
-          } else if (item.enclosure && item.enclosure.url && typeof item.enclosure.type === 'string' && item.enclosure.type.startsWith('image')) {
+          } else if (
+            item.enclosure &&
+            item.enclosure.url &&
+            typeof item.enclosure.type === 'string' &&
+            item.enclosure.type.startsWith('image')
+          ) {
             imageUrl = item.enclosure.url;
           } else {
             const content = item['content:encoded'] || item.content || '';
@@ -2085,35 +2184,35 @@ app.get("/api/news", async (req, res) => {
             }
           }
           if (imageUrl) {
-            imageUrl = imageUrl.replace('/standard/240/', '/standard/800/');
+            // Balance sharpness & mobile bandwidth (624px vs 800px)
+            imageUrl = imageUrl.replace('/standard/240/', '/standard/624/');
           }
+          const pubTime = item.pubDate ? new Date(item.pubDate) : null;
+          const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
           return {
             source: feedConfig.source,
-            time: item.pubDate ? new Date(item.pubDate).toLocaleString() : "RECENT",
-            timestamp: item.pubDate ? new Date(item.pubDate).getTime() : Date.now(),
-            title: item.title,
-            summary: item.contentSnippet || item.content || "",
-            likes: Math.floor(Math.random() * 500) + 10,
-            comments: Math.floor(Math.random() * 100),
+            time: pubTime && !isNaN(pubTime.getTime()) ? pubTime.toISOString() : "RECENT",
+            timestamp,
+            title: String(item.title || "").trim(),
+            summary: cleanSummaryText(item.contentSnippet || item.content || "", 260),
+            likes: 0,
+            comments: 0,
             image: imageUrl || null,
             link: item.link
           };
         });
-      } catch (feedError) {
-        console.error(`Error fetching feed ${feedConfig.url}:`, feedError.message);
+      } catch (feedError: any) {
+        console.error(`Error fetching feed ${feedConfig.url}:`, feedError?.message || feedError);
         return [];
       }
     });
 
     const results = await Promise.all(feedPromises);
-    const allItems = results.flat();
-
-    // Sort by newest
+    const allItems = results.flat().filter((item) => item.title);
     allItems.sort((a, b) => b.timestamp - a.timestamp);
-    
-    // Deduplicate by URL or title
-    const seen = new Set();
-    const uniqueItems = [];
+
+    const seen = new Set<string>();
+    const uniqueItems: any[] = [];
     for (const item of allItems) {
       const identifier = item.link || item.title;
       if (!seen.has(identifier)) {
@@ -2122,15 +2221,70 @@ app.get("/api/news", async (req, res) => {
       }
     }
 
-    // Assign id and isTopStory
-    const finalItems = uniqueItems.map((item, index) => ({
+    const finalItems = uniqueItems.slice(0, 36).map((item, index) => ({
       ...item,
       id: index + 1,
       isTopStory: category === "Top Stories" ? index < 5 : index < 3
     }));
 
-    recordNewsDelivery(String(category), finalItems.length);
-    res.json(finalItems);
+    if (finalItems.length > 0) {
+      newsCache.set(category, { items: finalItems, fetchedAt: Date.now() });
+    }
+
+    return finalItems;
+  })();
+
+  inFlightNewsFetches.set(category, job);
+  try {
+    return await job;
+  } finally {
+    inFlightNewsFetches.delete(category);
+  }
+}
+
+app.get("/api/news", async (req, res) => {
+  try {
+    const rawCat = typeof req.query.category === "string" ? req.query.category.trim() : "Top Stories";
+    const category = CATEGORY_FEEDS[rawCat] ? rawCat : "Top Stories";
+    const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+
+    const cached = newsCache.get(category);
+    const age = cached ? Date.now() - cached.fetchedAt : Infinity;
+
+    // 1. Fresh cache hit -> respond immediately
+    if (!forceRefresh && cached && age < NEWS_CACHE_FRESH_MS) {
+      res.setHeader("Cache-Control", "public, max-age=120, stale-while-revalidate=600");
+      res.setHeader("X-News-Cache", "HIT");
+      recordNewsDelivery(category, cached.items.length);
+      return res.json(cached.items);
+    }
+
+    // 2. Stale cache hit -> respond immediately & refresh in the background
+    if (!forceRefresh && cached && age < NEWS_CACHE_STALE_MS) {
+      res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=600");
+      res.setHeader("X-News-Cache", "STALE");
+      recordNewsDelivery(category, cached.items.length);
+      fetchCategoryNewsFromFeeds(category).catch(() => {});
+      return res.json(cached.items);
+    }
+
+    // 3. Cold miss or explicit refresh -> fetch upstream (deduplicated)
+    const freshItems = await fetchCategoryNewsFromFeeds(category);
+    if (freshItems.length > 0) {
+      res.setHeader("Cache-Control", "public, max-age=120, stale-while-revalidate=600");
+      res.setHeader("X-News-Cache", "MISS");
+      recordNewsDelivery(category, freshItems.length);
+      return res.json(freshItems);
+    }
+
+    // 4. Upstream failed completely -> serve stale cache if available
+    if (cached && cached.items.length > 0) {
+      res.setHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
+      res.setHeader("X-News-Cache", "FALLBACK");
+      return res.json(cached.items);
+    }
+
+    return res.json([]);
   } catch (error) {
     console.error("RSS API Error:", error);
     res.status(500).json({ error: "Internal server error" });
@@ -2163,9 +2317,24 @@ if (!isProd) {
   });
 } else {
   const distDir = path.resolve(process.cwd(), "dist");
-  app.use(express.static(distDir, { dotfiles: "deny", index: false }));
+  app.use(
+    "/assets",
+    express.static(path.join(distDir, "assets"), {
+      dotfiles: "deny",
+      immutable: true,
+      maxAge: "1y",
+    })
+  );
+  app.use(
+    express.static(distDir, {
+      dotfiles: "deny",
+      index: false,
+      maxAge: "1d",
+    })
+  );
   app.get("*", (req, res, next) => {
     if (req.path.startsWith("/api/")) return next();
+    res.setHeader("Cache-Control", "no-cache");
     res.sendFile(path.join(distDir, "index.html"));
   });
 }
@@ -2209,4 +2378,6 @@ function resolveListenPort(): number {
 const PORT = resolveListenPort();
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Server is listening on http://0.0.0.0:${PORT}...`);
+  // Non-blocking warmup of Top Stories cache so first visitor gets instant response
+  fetchCategoryNewsFromFeeds("Top Stories").catch(() => {});
 });

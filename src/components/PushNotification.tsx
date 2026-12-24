@@ -79,7 +79,7 @@ export default function PushNotification() {
         if (payload.notification) {
            new Notification(payload.notification.title || 'New Story', {
              body: payload.notification.body,
-             icon: '/logo.png'
+             icon: '/logo-sm.png'
            });
         }
       });
@@ -114,6 +114,8 @@ export default function PushNotification() {
   }, [permission, enabled]);
 
   useEffect(() => {
+    if (permission !== 'granted' || !enabled) return;
+
     const fetchNews = async () => {
       try {
         const res = await axios.get('/api/news');
@@ -126,11 +128,14 @@ export default function PushNotification() {
         }
       }
     };
-    fetchNews();
-    
-    const pollInterval = setInterval(fetchNews, 120000);
-    return () => clearInterval(pollInterval);
-  }, []);
+
+    const initialTimer = setTimeout(fetchNews, 30000);
+    const pollInterval = setInterval(fetchNews, 300000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(pollInterval);
+    };
+  }, [permission, enabled]);
 
   const matchesInterests = useCallback((item: NewsItem) => {
     if (selectedInterests.length === 0) return false;

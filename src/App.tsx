@@ -1,19 +1,19 @@
-import React, { useState, useEffect, Suspense } from 'react';
-import { Home, Film, ShieldCheck, Loader2, Compass, Bookmark, User as UserIcon, Search, Video } from 'lucide-react';
-import LiveBroadcasts from './components/LiveBroadcasts';
-import PushNotification from './components/PushNotification';
-import AuthModal from './components/AuthModal';
+import React, { useState, useEffect, Suspense, useRef, useCallback } from 'react';
+import { Home, Film, Loader2, Compass, User as UserIcon, Video } from 'lucide-react';
 import GlobalMenu from './components/GlobalMenu';
 import GlobalHeader from './components/GlobalHeader';
 import ErrorBoundary from './components/ErrorBoundary';
 import ActiveDownloadsBar from './components/ActiveDownloadsBar';
+import NewsFeed from './components/NewsFeed';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth } from './lib/firebase';
 import { isAdminUser } from './utils/subscription';
 import { fetchPlatformStatus } from './utils/geo';
 import axios from 'axios';
 
-const NewsFeed = React.lazy(() => import('./components/NewsFeed'));
+const PushNotification = React.lazy(() => import('./components/PushNotification'));
+const LiveBroadcasts = React.lazy(() => import('./components/LiveBroadcasts'));
+const AuthModal = React.lazy(() => import('./components/AuthModal'));
 const MovieSearch = React.lazy(() => import('./components/MovieSearch'));
 const AdminDashboard = React.lazy(() => import('./components/AdminDashboard'));
 const ArticleView = React.lazy(() => import('./components/ArticleView'));
@@ -24,6 +24,36 @@ const Explore = React.lazy(() => import('./components/Explore'));
 const AdFreeMovies = React.lazy(() => import('./components/AdFreeMovies'));
 const AIContentAutomation = React.lazy(() => import('./components/AIContentAutomation'));
 const PromoPosterStudio = React.lazy(() => import('./components/PromoPosterStudio'));
+
+const NEWS_STORAGE_PREFIX = 'gns_news_cache_v1:';
+const NEWS_STORAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function readCachedNewsFromStorage(category: string): { items: any[]; savedAt: number } | null {
+  try {
+    const raw = localStorage.getItem(`${NEWS_STORAGE_PREFIX}${category}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed?.items) || parsed.items.length === 0) return null;
+    if (typeof parsed.savedAt === 'number' && Date.now() - parsed.savedAt > NEWS_STORAGE_MAX_AGE_MS) {
+      return null;
+    }
+    return { items: parsed.items, savedAt: parsed.savedAt || 0 };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedNewsToStorage(category: string, items: any[]) {
+  try {
+    if (!Array.isArray(items) || items.length === 0) return;
+    localStorage.setItem(
+      `${NEWS_STORAGE_PREFIX}${category}`,
+      JSON.stringify({ items: items.slice(0, 36), savedAt: Date.now() })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 
 export default function App() {
@@ -45,12 +75,6 @@ export default function App() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   
-  const [newsItems, setNewsItems] = useState<any[]>([]);
-  const [isLoadingNews, setIsLoadingNews] = useState(true);
-  const [selectedArticle, setSelectedArticle] = useState<any>(null);
-  const [cachedNews, setCachedNews] = useState<Record<string, any[]>>({});
-  const [newsError, setNewsError] = useState(false);
-  const [isFetchingCategory, setIsFetchingCategory] = useState<string | null>(null);
   const [activeCategory, setActiveCategory] = useState(() => {
     const hash = window.location.hash;
     if (hash.startsWith('#category=')) {
@@ -60,14 +84,28 @@ export default function App() {
     return "Top Stories";
   });
 
+  const initialCache = readCachedNewsFromStorage(activeCategory);
+  const [newsItems, setNewsItems] = useState<any[]>(() => initialCache?.items || []);
+  const [isLoadingNews, setIsLoadingNews] = useState(() => !initialCache?.items?.length);
+  const [selectedArticle, setSelectedArticle] = useState<any>(null);
+  const cachedNewsRef = useRef<Record<string, any[]>>(
+    initialCache?.items ? { [activeCategory]: initialCache.items } : {}
+  );
+  const inFlightCategoryRef = useRef<string | null>(null);
+  const [newsError, setNewsError] = useState(false);
+
   useEffect(() => {
-    fetchPlatformStatus();
+    const statusTimer = setTimeout(() => {
+      fetchPlatformStatus();
+    }, 1500);
     const handleStatusChanged = () => {
-      // Force trigger state update
       setUser(prev => (prev ? { ...prev } as User : null));
     };
     window.addEventListener('platform-status-changed', handleStatusChanged);
-    return () => window.removeEventListener('platform-status-changed', handleStatusChanged);
+    return () => {
+      clearTimeout(statusTimer);
+      window.removeEventListener('platform-status-changed', handleStatusChanged);
+    };
   }, []);
 
   useEffect(() => {
@@ -75,10 +113,6 @@ export default function App() {
       setUser(currentUser);
     });
     return () => unsubscribe();
-  }, []);
-
-  useEffect(() => {
-    fetchRealtimeNews(activeCategory);
   }, []);
 
   useEffect(() => {
@@ -112,38 +146,74 @@ export default function App() {
     return () => window.removeEventListener('navigate', handleNavigate);
   }, []);
 
-  const fetchRealtimeNews = async (category: string = "Top Stories", forceRefresh = false) => {
-    if (!forceRefresh && cachedNews[category] && cachedNews[category].length > 0) {
-        setNewsItems(cachedNews[category]);
-        setIsLoadingNews(false);
-        setNewsError(false);
-        return;
-    }
-    if (isFetchingCategory === category) return; // prevent duplicate fetch
+  const fetchRealtimeNews = useCallback(async (category: string = "Top Stories", forceRefresh = false) => {
+    const memCached = cachedNewsRef.current[category];
+    const storageCached = !memCached ? readCachedNewsFromStorage(category) : null;
+    const instantItems = memCached?.length ? memCached : storageCached?.items || null;
 
-    setIsFetchingCategory(category);
-    setIsLoadingNews(true); 
-    if(!forceRefresh) setNewsItems([]);
-    setNewsError(false);
-    
-    try {
-      const res = await axios.get(`/api/news?category=${encodeURIComponent(category)}&t=${Date.now()}`, { timeout: 15000 });
-      const formattedData = res.data.map((item: any) => ({
-        ...item,
-        image: item.image,
-      }));
-      setNewsItems(formattedData);
-      setCachedNews(prev => ({ ...prev, [category]: formattedData }));
-      if (formattedData.length === 0) setNewsError(true);
-    } catch (error) {
-      console.error("Error fetching news:", error);
-      setNewsError(true);
+    if (instantItems && instantItems.length > 0) {
+      cachedNewsRef.current[category] = instantItems;
+      setNewsItems(instantItems);
+      setNewsError(false);
+      setIsLoadingNews(false);
+      if (!forceRefresh && memCached?.length) {
+        return;
+      }
+    }
+
+    if (inFlightCategoryRef.current === category) return;
+    inFlightCategoryRef.current = category;
+    if (!instantItems || instantItems.length === 0) {
+      setIsLoadingNews(true);
       setNewsItems([]);
+    }
+    setNewsError(false);
+
+    const requestUrl = `/api/news?category=${encodeURIComponent(category)}${forceRefresh ? '&refresh=1' : ''}`;
+    let lastError: unknown = null;
+
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const res = await axios.get(requestUrl, {
+            timeout: attempt === 0 ? 18000 : 25000,
+          });
+          if (Array.isArray(res.data) && res.data.length > 0) {
+            cachedNewsRef.current[category] = res.data;
+            writeCachedNewsToStorage(category, res.data);
+            setNewsItems(res.data);
+            setNewsError(false);
+            return;
+          }
+          if (Array.isArray(res.data) && res.data.length === 0 && attempt === 2) {
+            if (!instantItems?.length) setNewsError(true);
+            return;
+          }
+        } catch (err) {
+          lastError = err;
+          if (attempt < 2) {
+            await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1)));
+          }
+        }
+      }
+      if (lastError) {
+        console.error("Error fetching news:", lastError);
+        if (!instantItems || instantItems.length === 0) {
+          setNewsError(true);
+          setNewsItems([]);
+        }
+      }
     } finally {
       setIsLoadingNews(false);
-      setIsFetchingCategory(null);
+      if (inFlightCategoryRef.current === category) {
+        inFlightCategoryRef.current = null;
+      }
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    fetchRealtimeNews(activeCategory, false);
+  }, [activeCategory, fetchRealtimeNews]);
 
   const handleArticleClick = (article: any) => {
     setSelectedArticle(article);
@@ -229,7 +299,9 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-white font-sans selection:bg-blue-500/30 pb-20 lg:pb-0 relative flex flex-col">
       <GlobalMenu />
-      <PushNotification />
+      <Suspense fallback={null}>
+        <PushNotification />
+      </Suspense>
       
       {/* Hide header on article view for immersive reading */}
       {currentView !== 'article' && (
@@ -297,8 +369,14 @@ export default function App() {
         </button>
       </div>
 
-      <LiveBroadcasts />
-      <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} />
+      <Suspense fallback={null}>
+        <LiveBroadcasts />
+      </Suspense>
+      {isAuthModalOpen && (
+        <Suspense fallback={null}>
+          <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} />
+        </Suspense>
+      )}
 
     </div>
   );

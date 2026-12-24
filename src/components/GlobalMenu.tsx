@@ -82,7 +82,7 @@ export default function GlobalMenu() {
               {modalType === 'about' && (
                 <div className="space-y-4 text-sm leading-relaxed">
                   <div className="flex justify-center mb-6">
-                    <img src="/logo.png" alt="Logo" className="w-20 h-20 object-contain rounded-2xl shadow-lg border border-white/10" />
+                    <img src="/logo-sm.png" alt="Logo" width={80} height={80} loading="lazy" decoding="async" className="w-20 h-20 object-contain rounded-2xl shadow-lg border border-white/10" />
                   </div>
                   <p><strong>Global News Site</strong> is your premier destination for the latest worldwide headlines and movie entertainment.</p>
                   <p>Our mission is to provide an uninterrupted, fast, and reliable platform to stay updated with global events and enjoy high-quality movie trailers in one seamless experience.</p>

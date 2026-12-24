@@ -25,7 +25,7 @@ export default function GlobalHeader({
           onClick={() => window.dispatchEvent(new CustomEvent('navigate', { detail: 'news' }))}
           className="flex items-center gap-3 cursor-pointer"
         >
-          <img src="/logo.png" alt="GlobalNews Logo" className="w-8 h-8 rounded-lg object-contain bg-white/5" />
+          <img src="/logo-sm.png" alt="GlobalNews Logo" width={32} height={32} decoding="async" className="w-8 h-8 rounded-lg object-contain bg-white/5" />
           <h1 className="text-xl font-bold text-white tracking-tight">GlobalNews</h1>
         </div>
                 

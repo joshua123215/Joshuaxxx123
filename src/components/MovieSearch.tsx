@@ -909,8 +909,11 @@ export default function MovieSearch() {
       <div className="mb-6 lg:hidden flex items-center justify-between">
         <div className="flex items-center gap-3">
           <img
-            src="/logo.png"
+            src="/logo-sm.png"
             alt="GNS Logo"
+            width={40}
+            height={40}
+            decoding="async"
             className="h-10 w-10 object-contain rounded-lg cursor-pointer"
             title="Global News Site"
           />

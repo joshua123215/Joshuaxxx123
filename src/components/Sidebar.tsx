@@ -25,8 +25,11 @@ export default function Sidebar({ currentView, setCurrentView, user, onOpenAuth 
     <aside className="fixed left-0 top-0 h-screen w-64 border-r border-white/10 bg-[#0a0a0a] p-6 hidden lg:flex flex-col">
       <div className="flex items-center gap-3 mb-10">
         <img 
-          src="/logo.png" 
+          src="/logo-sm.png" 
           alt="GNS Logo" 
+          width={40}
+          height={40}
+          decoding="async"
           className="w-10 h-10 object-contain rounded-xl"
         />
         <h1 className="text-xl font-bold text-white tracking-tight m-0">Global News Site</h1>
