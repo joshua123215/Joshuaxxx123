@@ -1974,64 +1974,104 @@ app.get("/api/movies/trailer", async (req, res) => {
 });
 
 
+const SEARCH_SYNONYMS: Record<string, string[]> = {
+  ai: ["artificial intelligence", "openai", "gemini", "chatgpt", "machine learning", "llm", "robot"],
+  "artificial intelligence": ["ai", "openai", "gemini", "chatgpt", "machine learning", "llm"],
+  tech: ["technology", "software", "chip", "apple", "google", "microsoft", "startup", "cyber"],
+  technology: ["tech", "ai", "software", "chip", "apple", "google", "microsoft", "digital", "app"],
+  "global markets": ["market", "stock", "economy", "bank", "inflation", "trade", "oil", "dollar", "business"],
+  markets: ["market", "stock", "economy", "bank", "inflation", "trade"],
+  "elections 2026": ["election", "vote", "president", "parliament", "campaign", "poll"],
+  election: ["vote", "president", "parliament", "campaign", "ballot"],
+  "climate change": ["climate", "warming", "carbon", "flood", "storm", "energy", "solar", "weather"],
+  climate: ["weather", "flood", "storm", "energy", "warming", "emissions"],
+  ghana: ["accra", "ghana", "mahama", "bawumia", "cedi", "kumasi", "ashanti", "myjoyonline"],
+  sports: ["football", "soccer", "premier league", "nba", "fifa", "match", "goal", "coach", "champion", "black stars"],
+  football: ["football", "soccer", "premier league", "champions league", "la liga", "fifa", "caf", "goal", "match", "club", "striker", "coach", "black stars"],
+  soccer: ["football", "soccer", "premier league", "fifa", "goal", "match", "coach"],
+  entertainment: ["movie", "film", "music", "celebrity", "netflix", "album", "concert", "actor", "hollywood", "nollywood"],
+  movies: ["movie", "film", "cinema", "box office", "netflix", "actor", "trailer"],
+  music: ["music", "album", "song", "concert", "singer", "artist", "grammy", "afrobeats"],
+  health: ["health", "hospital", "vaccine", "doctor", "disease", "medical", "virus", "who"],
+  business: ["business", "economy", "bank", "market", "company", "revenue", "trade", "finance"],
+  economy: ["economy", "inflation", "bank", "gdp", "trade", "market", "currency", "cedi", "dollar"],
+  politics: ["politic", "president", "parliament", "government", "minister", "senate", "policy"],
+  science: ["science", "space", "nasa", "research", "study", "discovery", "planet", "quantum"],
+  world: ["world", "global", "international", "nation", "war", "summit", "treaty"],
+};
+
 app.get("/api/search-news", async (req, res) => {
   try {
-    const q = (req.query.q || "").toString().toLowerCase();
+    const rawQ = String(req.query.q || "").trim().slice(0, 120);
+    const q = rawQ.toLowerCase();
     if (!q) return res.json([]);
-    
-    // search across a few top feeds
-    const feedsToFetch = [
-      ...CATEGORY_FEEDS["Top Stories"],
-      ...CATEGORY_FEEDS["World"],
-      ...CATEGORY_FEEDS["Technology"],
-      ...CATEGORY_FEEDS["Business"]
-    ];
-    // unique feeds
-    const uniqueFeeds = Array.from(new Set(feedsToFetch.map(f => f.url))).map(url => feedsToFetch.find(f => f.url === url));
-    
-    let allItems: any[] = [];
-    
-    for (const feedConfig of uniqueFeeds) {
-      if (!feedConfig) continue;
-      try {
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Feed timeout')), 8000));
-        const feed = await Promise.race([parser.parseURL(feedConfig.url), timeoutPromise]) as any;
-        const items = feed.items.map((item) => {
-          let imageUrl;
-          if (item.media && item.media.$ && item.media.$.url) {
-            imageUrl = item.media.$.url.replace('/standard/240/', '/standard/800/');
-          } else if (item.mediaContent && item.mediaContent.$ && item.mediaContent.$.url) {
-            imageUrl = item.mediaContent.$.url;
-          }
-          return {
-            source: feedConfig.source,
-            time: item.pubDate ? new Date(item.pubDate).toLocaleString() : "RECENT",
-            timestamp: item.pubDate ? new Date(item.pubDate).getTime() : Date.now(),
-            title: item.title,
-            summary: item.contentSnippet || item.content || "",
-            likes: Math.floor(Math.random() * 500) + 10,
-            comments: Math.floor(Math.random() * 100),
-            image: imageUrl,
-            link: item.link
-          };
-        });
-        allItems = [...allItems, ...items];
-      } catch (e) {}
+
+    const coreCats = ["Top Stories", "Ghana", "World", "Technology", "Business", "Sports", "Entertainment", "Politics", "Health", "Science"];
+    const allCategories = Object.keys(CATEGORY_FEEDS);
+    const baseTerms = q.split(/\s+/).filter((t) => t.length >= 2);
+    const expandedTerms = new Set<string>([q, ...baseTerms, ...(SEARCH_SYNONYMS[q] || [])]);
+    for (const t of baseTerms) {
+      for (const syn of SEARCH_SYNONYMS[t] || []) expandedTerms.add(syn);
     }
-    
-    // Filter
-    const results = allItems.filter(item => 
-      (item.title && item.title.toLowerCase().includes(q)) || 
-      (item.summary && item.summary.toLowerCase().includes(q)) ||
-      (item.source && item.source.toLowerCase().includes(q))
-    );
-    
-    const finalSearchResults = results.sort((a,b) => b.timestamp - a.timestamp).slice(0, 50);
-    recordNewsSearchDelivery(finalSearchResults.length);
-    res.json(finalSearchResults);
+    const termList = Array.from(expandedTerms);
+
+    const runScore = (pool: any[]) => {
+      const seen = new Set<string>();
+      const uniqueItems: any[] = [];
+      for (const item of pool) {
+        const key = item.link || item.title;
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        uniqueItems.push(item);
+      }
+
+      return uniqueItems
+        .map((item) => {
+          const title = String(item.title || "").toLowerCase();
+          const summary = String(item.summary || "").toLowerCase();
+          const source = String(item.source || "").toLowerCase();
+          let score = 0;
+
+          if (title.includes(q)) score += 10;
+          if (summary.includes(q)) score += 5;
+          if (source.includes(q)) score += 4;
+
+          for (const term of termList) {
+            if (title.includes(term)) score += 3;
+            if (summary.includes(term)) score += 1;
+          }
+          return { item, score };
+        })
+        .filter((entry) => entry.score > 0)
+        .sort((a, b) => b.score - a.score || (b.item.timestamp || 0) - (a.item.timestamp || 0))
+        .slice(0, 40)
+        .map((entry) => entry.item);
+    };
+
+    const cachedBuckets = allCategories
+      .map((cat) => newsCache.get(cat)?.items || [])
+      .flat();
+
+    let scored = runScore(cachedBuckets);
+
+    // If cached results are sparse, fetch any uncached core categories in parallel
+    if (scored.length < 6) {
+      const missingCats = coreCats.filter((cat) => CATEGORY_FEEDS[cat] && !newsCache.get(cat)?.items?.length);
+      if (missingCats.length > 0) {
+        const fetched = await Promise.allSettled(
+          missingCats.map((cat) => fetchCategoryNewsFromFeeds(cat))
+        );
+        const freshItems = fetched.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+        scored = runScore([...cachedBuckets, ...freshItems]);
+      }
+    }
+
+    recordNewsSearchDelivery(scored.length);
+    res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+    return res.json(scored);
   } catch (error) {
     console.error("Error searching news:", error);
-    res.status(500).send("Error searching news");
+    return res.status(500).json({ error: "Error searching news" });
   }
 });
 

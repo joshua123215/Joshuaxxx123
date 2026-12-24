@@ -4,7 +4,8 @@ import {
   FileText, ShieldCheck 
 } from 'lucide-react';
 import { downloadNativeImage, downloadNativePDF } from '../utils/download';
-import { isAdminUser } from '../utils/subscription';
+import { isAdminUser } from '../utils/admin';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface NewsItem {
   id: number;
@@ -29,6 +30,7 @@ export default function ArticleView({
   user,
 }: ArticleViewProps) {
   const [isBookmarked, setIsBookmarked] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const isAdmin = isAdminUser(user);
 
   const formatTime = (dateString: string) => {
@@ -88,26 +90,27 @@ export default function ArticleView({
         }
       }
     } else {
-      navigator.clipboard.writeText(article.link || window.location.href);
-      alert('Link copied to clipboard');
+      const ok = await copyTextToClipboard(article.link || window.location.href);
+      if (ok) {
+        setCopiedLink(true);
+        setTimeout(() => setCopiedLink(false), 2000);
+      }
     }
   };
 
   return (
     <div className="bg-[#0a0a0a] min-h-screen pb-24">
       {/* Article Header & Image */}
-      <div className="relative w-full h-[400px] sm:h-[500px]">
-        {(article.image || article.link) ? (
-          <img 
-            src={article.image || `/api/og-image?url=${encodeURIComponent(article.link || "")}`} 
+      <div className="relative w-full h-[400px] sm:h-[500px] bg-gradient-to-br from-gray-800 to-[#0a0a0a] flex items-center justify-center overflow-hidden">
+        <svg className="w-24 h-24 text-white/10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9a2 2 0 00-2-2h-2m-4-3H9M7 16h6M7 8h6v4H7V8z"></path></svg>
+        {(article.image || article.link) && (
+          <img
+            src={article.image || `/api/og-image?url=${encodeURIComponent(article.link || "")}`}
             alt={article.title}
-            className="w-full h-full object-cover"
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 w-full h-full object-cover"
             onError={(e) => { e.currentTarget.style.display = 'none'; }}
           />
-        ) : (
-          <div className="w-full h-full bg-gradient-to-br from-gray-800 to-[#0a0a0a] flex items-center justify-center">
-             <svg className="w-24 h-24 text-white/10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9a2 2 0 00-2-2h-2m-4-3H9M7 16h6M7 8h6v4H7V8z"></path></svg>
-          </div>
         )}
         <div className="absolute inset-0 bg-gradient-to-t from-[#0a0a0a] via-[#0a0a0a]/60 to-transparent" />
         
@@ -144,11 +147,11 @@ export default function ArticleView({
 
         <div className="flex items-center justify-between py-4 border-y border-white/10 mb-8">
           <div className="flex items-center gap-4">
-            <button 
+            <button
               onClick={handleShare}
-              className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 rounded-full transition-colors text-sm font-medium text-white"
+              className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 rounded-full transition-colors text-sm font-medium text-white cursor-pointer"
             >
-              <Share2 className="w-4 h-4" /> Share
+              <Share2 className="w-4 h-4" /> {copiedLink ? 'Copied!' : 'Share'}
             </button>
             <button 
               onClick={toggleBookmark}

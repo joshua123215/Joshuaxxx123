@@ -18,6 +18,28 @@ import {
   aiGenerationLimiter,
   logSecurityEvent,
 } from "./security.js";
+import { verifyFirebaseIdToken, VerifiedFirebaseUser } from "./firebaseAuthVerify.js";
+
+async function requireVerifiedAutomationUser(req: Request, res: Response, next: () => void) {
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Please sign in to access AI Video Studio." });
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length < 32) {
+    return res.status(401).json({ error: "Invalid session token. Please sign in again." });
+  }
+  try {
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified) {
+      return res.status(401).json({ error: "Your session expired. Please sign in again." });
+    }
+    (req as any).verifiedUser = verified;
+    return next();
+  } catch {
+    return res.status(500).json({ error: "Authentication check temporarily unavailable." });
+  }
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -54,12 +76,42 @@ export const automationRouter = Router();
 // ============================================================================
 // CONSTANTS & PRICING LIMITS (COST CONTROL)
 // ============================================================================
-export const FREE_MONTHLY_VIDEO_LIMIT = 3;
-export const PRO_MONTHLY_VIDEO_LIMIT = 20; // Explicitly 20 videos/month for $1/mo (Never unlimited)
-export const FREE_MONTHLY_VOICE_CHAR_LIMIT = 2400; // ~3 videos * 800 chars max
-export const PRO_MONTHLY_VOICE_CHAR_LIMIT = 14000; // ~20 videos * 700 chars max to keep $1/mo plan profitable
+export const DAILY_VIDEO_POST_LIMIT = 100; // Up to 100 AI video posts per day per user
+export const FREE_MONTHLY_VIDEO_LIMIT = 3000;
+export const PRO_MONTHLY_VIDEO_LIMIT = 3000;
+export const FREE_MONTHLY_VOICE_CHAR_LIMIT = 2_500_000;
+export const PRO_MONTHLY_VOICE_CHAR_LIMIT = 2_500_000;
 export const PRO_PRICE_USD = 0;
 export const PRO_PRICE_GHS = 0; // 100% Free - All payments removed
+
+export type VideoStyle =
+  | "cinematic_color"
+  | "noir_mono"
+  | "breaking_news"
+  | "cyber_neon"
+  | "golden_hour"
+  | "documentary"
+  | "minimalist"
+  | "vibrant_pop";
+
+export type VideoTone =
+  | "inspirational"
+  | "bold"
+  | "urgent"
+  | "educational"
+  | "storyteller"
+  | "entertaining";
+
+const VIDEO_STYLE_PALETTES: Record<VideoStyle, { label: string; colors: string[]; mono: boolean }> = {
+  cinematic_color: { label: "Cinematic Color", colors: ["#3B82F6", "#06B6D4", "#8B5CF6", "#F59E0B"], mono: false },
+  noir_mono: { label: "Dark Noir B&W", colors: ["#F8FAFC", "#CBD5E1", "#94A3B8", "#38FF00"], mono: true },
+  breaking_news: { label: "Breaking News Desk", colors: ["#EF4444", "#F8FAFC", "#F59E0B", "#3B82F6"], mono: false },
+  cyber_neon: { label: "Cyber Neon", colors: ["#22D3EE", "#A855F7", "#10B981", "#F43F5E"], mono: false },
+  golden_hour: { label: "Golden Hour Warm", colors: ["#F59E0B", "#F97316", "#FDE047", "#FB7185"], mono: false },
+  documentary: { label: "Documentary Classic", colors: ["#E2E8F0", "#64748B", "#0EA5E9", "#10B981"], mono: false },
+  minimalist: { label: "Clean Minimalist", colors: ["#FFFFFF", "#93C5FD", "#A7F3D0", "#FDE68A"], mono: false },
+  vibrant_pop: { label: "Vibrant Pop", colors: ["#EC4899", "#8B5CF6", "#FACC15", "#06B6D4"], mono: false },
+};
 
 // Default ElevenLabs Voice: Adam
 export const ELEVENLABS_ADAM_VOICE_ID = "pNInz6obpgDQGcFmaJgB";
@@ -133,6 +185,9 @@ export interface AutomationJob {
   platform: SocialPlatform;
   targetDurationSec: number; // 30 - 60
   customTopic?: string;
+  videoStyle?: VideoStyle;
+  videoTone?: VideoTone;
+  variationSeed?: number;
   isAutoMode: boolean;
   status: JobStage;
   progress: number; // 0 - 100
@@ -185,6 +240,8 @@ export interface UserAutomationAccount {
   proExpiresAt?: number;
   currentMonthKey: string; // e.g. "2026-10"
   videosUsedThisMonth: number;
+  currentDayKey?: string; // e.g. "2026-12-24"
+  videosUsedToday?: number;
   totalVideosCreated: number;
   totalApiCallsTracked: number;
   voiceCharactersUsedThisMonth: number;
@@ -442,10 +499,15 @@ function isOwnerEmail(email?: string): boolean {
   return OWNER_EMAILS.includes(email.trim().toLowerCase());
 }
 
+function getCurrentDayKey(): string {
+  const now = new Date();
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")}`;
+}
+
 function getOrCreateAccount(userId: string, email: string = ""): UserAutomationAccount {
   const monthKey = getCurrentMonthKey();
+  const dayKey = getCurrentDayKey();
   let acc = accounts.get(userId);
-  const isOwner = isOwnerEmail(email);
 
   if (!acc) {
     acc = {
@@ -455,6 +517,8 @@ function getOrCreateAccount(userId: string, email: string = ""): UserAutomationA
       proExpiresAt: undefined,
       currentMonthKey: monthKey,
       videosUsedThisMonth: 0,
+      currentDayKey: dayKey,
+      videosUsedToday: 0,
       totalVideosCreated: 0,
       totalApiCallsTracked: 0,
       voiceCharactersUsedThisMonth: 0,
@@ -474,13 +538,17 @@ function getOrCreateAccount(userId: string, email: string = ""): UserAutomationA
       acc.plan = "PRO";
       changed = true;
     }
-    // Reset monthly counter on new month
     if (acc.currentMonthKey !== monthKey) {
       acc.currentMonthKey = monthKey;
       acc.videosUsedThisMonth = 0;
       acc.voiceCharactersUsedThisMonth = 0;
       acc.voiceGenerationsThisMonth = 0;
       acc.voiceCacheHitsThisMonth = 0;
+      changed = true;
+    }
+    if (acc.currentDayKey !== dayKey) {
+      acc.currentDayKey = dayKey;
+      acc.videosUsedToday = 0;
       changed = true;
     }
     if (changed) {
@@ -491,12 +559,16 @@ function getOrCreateAccount(userId: string, email: string = ""): UserAutomationA
   return acc;
 }
 
-function getMonthlyLimit(acc: UserAutomationAccount): number {
-  return acc.plan === "PRO" ? PRO_MONTHLY_VIDEO_LIMIT : FREE_MONTHLY_VIDEO_LIMIT;
+function getDailyLimit(_acc?: UserAutomationAccount): number {
+  return DAILY_VIDEO_POST_LIMIT;
 }
 
-function getMonthlyVoiceCharLimit(acc: UserAutomationAccount): number {
-  return acc.plan === "PRO" ? PRO_MONTHLY_VOICE_CHAR_LIMIT : FREE_MONTHLY_VOICE_CHAR_LIMIT;
+function getMonthlyLimit(_acc?: UserAutomationAccount): number {
+  return PRO_MONTHLY_VIDEO_LIMIT;
+}
+
+function getMonthlyVoiceCharLimit(_acc?: UserAutomationAccount): number {
+  return PRO_MONTHLY_VOICE_CHAR_LIMIT;
 }
 
 function checkRateLimit(key: string, maxRequests = 10, windowMs = 60_000): boolean {
@@ -671,7 +743,8 @@ interface AIProviderAdapter {
     category: ContentCategory,
     platform: SocialPlatform,
     durationSec: number,
-    customTopic?: string
+    customTopic?: string,
+    options?: { style?: VideoStyle; tone?: VideoTone; variationSeed?: number }
   ): Promise<GeneratedScriptResult>;
   generateVoiceoverWav(
     scriptText: string,
@@ -925,9 +998,14 @@ class GeminiAIProvider implements AIProviderAdapter {
     category: ContentCategory,
     platform: SocialPlatform,
     durationSec: number,
-    customTopic?: string
+    customTopic?: string,
+    options?: { style?: VideoStyle; tone?: VideoTone; variationSeed?: number }
   ): Promise<GeneratedScriptResult> {
     const theme = CATEGORY_THEMES[category] || CATEGORY_THEMES.Motivation;
+    const videoStyle: VideoStyle = options?.style && VIDEO_STYLE_PALETTES[options.style] ? options.style : "cinematic_color";
+    const stylePalette = VIDEO_STYLE_PALETTES[videoStyle];
+    const videoTone: VideoTone = options?.tone || "bold";
+    const variationSeed = typeof options?.variationSeed === "number" ? options.variationSeed : Math.floor(Math.random() * 10000);
     const sceneCount = durationSec >= 45 ? 6 : 5;
     const perSceneSec = Math.round(durationSec / sceneCount);
 
@@ -936,12 +1014,13 @@ class GeminiAIProvider implements AIProviderAdapter {
       try {
         const topicClause = customTopic
           ? `Focus specifically on this topic/angle: "${customTopic}".`
-          : `Pick a fresh, high-retention, viral-ready topic for ${category}.`;
+          : `Pick a fresh, unique, high-retention, viral-ready topic for ${category} (variation #${variationSeed}).`;
 
         const geminiCall = ai.models.generateContent({
           model: "gemini-3.8-flash",
           contents: `You are an elite short-form vertical video producer for ${platform}.
-Create a complete, high-retention ${durationSec}-second vertical 9:16 video package in the "${category}" category.
+Create a completely unique, high-retention ${durationSec}-second vertical 9:16 video package in the "${category}" category.
+Visual style: ${stylePalette.label}. Voice tone: ${videoTone}.
 ${topicClause}
 
 Requirements:
@@ -1003,7 +1082,7 @@ Return valid JSON matching the schema.`,
             narration: String(s.narration || "").trim(),
             visualHeadline: String(s.visualHeadline || `${category.toUpperCase()} #${idx + 1}`).trim(),
             visualSubtext: String(s.visualSubtext || "").trim(),
-            accentColor: theme.colors[idx % theme.colors.length],
+            accentColor: stylePalette.colors[idx % stylePalette.colors.length],
           }));
 
           if (normalizedScenes.length > 0) {
@@ -1035,19 +1114,36 @@ Return valid JSON matching the schema.`,
       }
     }
 
-    // Resilient Fallback Content Generator (if API key missing or quota reached)
-    return this.buildFallbackPlan(category, platform, durationSec, customTopic);
+    // Resilient Multi-Variant Fallback Content Generator (creates diverse videos even offline)
+    return this.buildFallbackPlan(category, platform, durationSec, customTopic, {
+      style: videoStyle,
+      tone: videoTone,
+      variationSeed,
+    });
   }
 
   private buildFallbackPlan(
     category: ContentCategory,
     platform: SocialPlatform,
     durationSec: number,
-    customTopic?: string
+    customTopic?: string,
+    options?: { style?: VideoStyle; tone?: VideoTone; variationSeed?: number }
   ): GeneratedScriptResult {
     const theme = CATEGORY_THEMES[category] || CATEGORY_THEMES.Motivation;
-    const hook = theme.defaultHooks[Math.floor(Math.random() * theme.defaultHooks.length)];
-    const topicLabel = customTopic ? customTopic.trim() : `${category} Mastery`;
+    const videoStyle: VideoStyle = options?.style && VIDEO_STYLE_PALETTES[options.style] ? options.style : "cinematic_color";
+    const stylePalette = VIDEO_STYLE_PALETTES[videoStyle];
+    const videoTone: VideoTone = options?.tone || "bold";
+    const seed = Math.abs(options?.variationSeed ?? Math.floor(Math.random() * 1000));
+    const hook = theme.defaultHooks[seed % theme.defaultHooks.length];
+    const toneAngles: Record<VideoTone, string> = {
+      inspirational: "Rising Against Odds",
+      bold: "Hard Truths Revealed",
+      urgent: "Act Before It Is Too Late",
+      educational: "Step-By-Step Breakdown",
+      storyteller: "The Untold Story",
+      entertaining: "Wait Until The Ending",
+    };
+    const topicLabel = customTopic ? customTopic.trim() : `${category} — ${toneAngles[videoTone]}`;
 
     const sceneTemplates: Record<ContentCategory, { headline: string; sub: string; text: string }[]> = {
       Motivation: [
@@ -1101,15 +1197,24 @@ Return valid JSON matching the schema.`,
       ],
     };
 
-    const selectedTemplates = sceneTemplates[category] || sceneTemplates.Motivation;
+    const baseTemplates = sceneTemplates[category] || sceneTemplates.Motivation;
+    // Rotate middle scenes by variationSeed so repeated requests produce distinct video flows
+    const middle = baseTemplates.slice(1, -1);
+    const shift = middle.length > 0 ? seed % middle.length : 0;
+    const rotatedMiddle = [...middle.slice(shift), ...middle.slice(0, shift)];
+    const selectedTemplates = [
+      { ...baseTemplates[0], sub: `${stylePalette.label} · ${toneAngles[videoTone]}` },
+      ...rotatedMiddle,
+      baseTemplates[baseTemplates.length - 1],
+    ];
     const perSceneSec = Math.round(durationSec / selectedTemplates.length);
     const scenes: VideoScene[] = selectedTemplates.map((tpl, idx) => ({
       sceneNumber: idx + 1,
       durationSec: perSceneSec,
-      narration: tpl.text,
+      narration: idx === 0 && customTopic ? `${customTopic.trim()}. ${tpl.text}` : tpl.text,
       visualHeadline: customTopic && idx === 0 ? customTopic.toUpperCase().slice(0, 28) : tpl.headline,
       visualSubtext: tpl.sub,
-      accentColor: theme.colors[idx % theme.colors.length],
+      accentColor: stylePalette.colors[(idx + seed) % stylePalette.colors.length],
     }));
 
     const musicProfile = resolveMusicProfileForTerm(category, customTopic || topicLabel);
@@ -2351,7 +2456,12 @@ async function processAutomationJob(jobId: string) {
         job.category,
         job.platform,
         job.targetDurationSec,
-        job.customTopic
+        job.customTopic,
+        {
+          style: job.videoStyle,
+          tone: job.videoTone,
+          variationSeed: job.variationSeed,
+        }
       );
       acc.totalApiCallsTracked += 1;
       saveAccounts();
@@ -2436,9 +2546,12 @@ async function processAutomationJob(jobId: string) {
 
     // Fetch cinematic B-roll photos for each scene in parallel (with disk cache & instant procedural fallback)
     const categoryPool = CINEMATIC_BROLL_POOL[job.category] || CINEMATIC_BROLL_POOL.Motivation;
-    const isNoirMonochrome =
-      job.category === "Motivation" ||
-      /(discipline|silence|grind|alone|focus|pain|mindset|dark|noir|stoic|warrior)/i.test(termContext);
+    const selectedStyle: VideoStyle = job.videoStyle && VIDEO_STYLE_PALETTES[job.videoStyle]
+      ? job.videoStyle
+      : job.category === "Motivation"
+        ? "noir_mono"
+        : "cinematic_color";
+    const isNoirMonochrome = VIDEO_STYLE_PALETTES[selectedStyle].mono;
 
     // Deterministic rotation offset based on job ID so each video gets fresh visual shots
     let poolOffset = 0;
@@ -2638,33 +2751,31 @@ setInterval(() => {
 // API ENDPOINTS
 // ============================================================================
 
-// 1. GET USER DASHBOARD SUMMARY (Account, Usage Limits, Jobs, Auto Mode Schedule)
-automationRouter.get("/api/automation/dashboard", (req: Request, res: Response) => {
-  const userId = String(req.query.userId || "").trim();
-  const email = String(req.query.email || "").trim();
-
-  if (!userId) {
-    return res.status(400).json({ error: "Authentication required (userId missing)." });
-  }
+// 1. GET USER DASHBOARD SUMMARY (Verified Firebase ID token required)
+automationRouter.get("/api/automation/dashboard", requireVerifiedAutomationUser, (req: Request, res: Response) => {
+  const verified = (req as any).verifiedUser as VerifiedFirebaseUser;
+  const userId = verified.uid;
+  const email = verified.email;
 
   const acc = getOrCreateAccount(userId, email);
-  const monthlyLimit = getMonthlyLimit(acc);
-  const videosRemaining = Math.max(0, monthlyLimit - acc.videosUsedThisMonth);
+  const dailyLimit = getDailyLimit(acc);
+  const usedToday = acc.videosUsedToday || 0;
+  const videosRemainingToday = Math.max(0, dailyLimit - usedToday);
 
   const userJobs = Array.from(jobs.values())
     .filter((j) => j.userId === userId)
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
   const schedule = schedules.get(userId) || null;
-  const userPayments = Array.from(payments.values())
-    .filter((p) => p.userId === userId)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
   return res.json({
     account: {
       ...acc,
-      monthlyLimit,
-      videosRemaining,
+      dailyLimit,
+      videosUsedToday: usedToday,
+      videosRemainingToday,
+      monthlyLimit: dailyLimit,
+      videosRemaining: videosRemainingToday,
       voiceCharLimit: getMonthlyVoiceCharLimit(acc),
       proPriceUsd: PRO_PRICE_USD,
       proPriceGhs: PRO_PRICE_GHS,
@@ -2675,38 +2786,41 @@ automationRouter.get("/api/automation/dashboard", (req: Request, res: Response) 
       defaultVoiceName: adminVoiceSettings.defaultVoiceName,
       speed: adminVoiceSettings.speed,
     },
+    availableStyles: Object.entries(VIDEO_STYLE_PALETTES).map(([id, cfg]) => ({
+      id,
+      label: cfg.label,
+    })),
     jobs: userJobs,
     schedule,
-    payments: userPayments,
+    payments: [],
     paymentConfig: {
       merchantName: "Global News",
-      amountUsd: PRO_PRICE_USD,
-      amountGhs: PRO_PRICE_GHS,
-      supportedProviders: ["ghana_momo_push", "paystack", "telecel", "mtn", "at"],
+      amountUsd: 0,
+      amountGhs: 0,
+      supportedProviders: [],
     },
   });
 });
 
-// 2. CREATE VIDEO GENERATION JOB(S) (Protected by Check 12 rate limit & cost controls)
-automationRouter.post("/api/automation/generate", aiGenerationLimiter, (req: Request, res: Response) => {
+// 2. CREATE VIDEO GENERATION JOB(S) — 100 posts/day per verified user
+automationRouter.post("/api/automation/generate", aiGenerationLimiter, requireVerifiedAutomationUser, (req: Request, res: Response) => {
+  const verified = (req as any).verifiedUser as VerifiedFirebaseUser;
+  const userId = verified.uid;
+  const userEmail = verified.email;
   const {
-    userId,
-    userEmail,
     category,
     platform,
     durationSec,
     videoCount = 1,
     customTopic,
+    videoStyle,
+    videoTone,
   } = req.body || {};
 
-  if (!userId || typeof userId !== "string") {
-    return res.status(401).json({ error: "Please sign in to create automated AI videos." });
-  }
-
-  // Rate limit check
-  if (!checkRateLimit(`gen_${userId}`, 6, 60_000)) {
+  // Rate limit check (allows bursting cleanly while blocking abuse)
+  if (!checkRateLimit(`gen_${userId}`, 12, 60_000)) {
     return res.status(429).json({
-      error: "Rate limit reached. Please wait a moment before starting more generations.",
+      error: "Please wait a moment before starting more video generations.",
     });
   }
 
@@ -2719,10 +2833,9 @@ automationRouter.post("/api/automation/generate", aiGenerationLimiter, (req: Req
 
   activeUserLocks.add(userId);
   try {
-    const acc = getOrCreateAccount(userId, userEmail || "");
+    const acc = getOrCreateAccount(userId, userEmail);
 
-    // Prevent rapid double-clicking within 4 seconds
-    if (acc.lastGenerationRequestedAt && Date.now() - acc.lastGenerationRequestedAt < 4000) {
+    if (acc.lastGenerationRequestedAt && Date.now() - acc.lastGenerationRequestedAt < 2000) {
       return res.status(429).json({
         error: "Duplicate click detected. Your video job is already queued.",
       });
@@ -2746,27 +2859,31 @@ automationRouter.post("/api/automation/generate", aiGenerationLimiter, (req: Req
       ? platform
       : "TikTok";
 
-    const parsedDuration = Math.min(60, Math.max(30, Number(durationSec) || 30));
-    const requestedCount = Math.min(3, Math.max(1, Number(videoCount) || 1));
+    const validStyles = Object.keys(VIDEO_STYLE_PALETTES) as VideoStyle[];
+    const selectedStyle: VideoStyle = validStyles.includes(videoStyle)
+      ? videoStyle
+      : "cinematic_color";
 
-    const monthlyLimit = getMonthlyLimit(acc);
-    const remaining = Math.max(0, monthlyLimit - acc.videosUsedThisMonth);
+    const validTones: VideoTone[] = [
+      "inspirational",
+      "bold",
+      "urgent",
+      "educational",
+      "storyteller",
+      "entertaining",
+    ];
+    const selectedTone: VideoTone = validTones.includes(videoTone) ? videoTone : "bold";
+
+    const parsedDuration = Math.min(60, Math.max(30, Number(durationSec) || 30));
+    const requestedCount = Math.min(10, Math.max(1, Number(videoCount) || 1));
+
+    const dailyLimit = getDailyLimit(acc);
+    const usedToday = acc.videosUsedToday || 0;
+    const remaining = Math.max(0, dailyLimit - usedToday);
 
     if (remaining < requestedCount) {
       return res.status(403).json({
-        error:
-          acc.plan === "FREE"
-            ? `You have ${remaining} video(s) remaining on the Free plan (${FREE_MONTHLY_VIDEO_LIMIT}/month). Upgrade to Pro ($1/month) for ${PRO_MONTHLY_VIDEO_LIMIT} videos/month.`
-            : `You have ${remaining} video(s) remaining of your ${PRO_MONTHLY_VIDEO_LIMIT} monthly Pro quota.`,
-        code: "QUOTA_EXCEEDED",
-      });
-    }
-
-    // Enforce monthly voice character profitability cap for $1/month plan
-    const voiceCharLimit = getMonthlyVoiceCharLimit(acc);
-    if (!isOwnerEmail(acc.email) && (acc.voiceCharactersUsedThisMonth || 0) >= voiceCharLimit) {
-      return res.status(403).json({
-        error: `Monthly ElevenLabs voiceover character budget (${voiceCharLimit.toLocaleString()} chars) reached for your ${acc.plan} plan.`,
+        error: `Daily limit reached: you have ${remaining} video post(s) remaining today (${dailyLimit}/day). It resets automatically at midnight UTC.`,
         code: "QUOTA_EXCEEDED",
       });
     }
@@ -2775,15 +2892,22 @@ automationRouter.post("/api/automation/generate", aiGenerationLimiter, (req: Req
     const createdJobs: AutomationJob[] = [];
 
     for (let i = 0; i < requestedCount; i++) {
+      const styleForJob =
+        requestedCount > 1 && i > 0 && !videoStyle
+          ? validStyles[(i + acc.totalVideosCreated) % validStyles.length]
+          : selectedStyle;
       const jobId = `vid_${Date.now()}_${i}_${crypto.randomBytes(3).toString("hex")}`;
       const newJob: AutomationJob = {
         id: jobId,
         userId,
-        userEmail: userEmail || acc.email,
+        userEmail,
         category: selectedCategory,
         platform: selectedPlatform,
         targetDurationSec: parsedDuration,
         customTopic: customTopic ? String(customTopic).trim().slice(0, 140) : undefined,
+        videoStyle: styleForJob,
+        videoTone: selectedTone,
+        variationSeed: acc.totalVideosCreated + i + Math.floor(Math.random() * 50),
         isAutoMode: false,
         status: "QUEUED",
         progress: 5,
@@ -2793,6 +2917,7 @@ automationRouter.post("/api/automation/generate", aiGenerationLimiter, (req: Req
         updatedAt: new Date().toISOString(),
       };
 
+      acc.videosUsedToday = (acc.videosUsedToday || 0) + 1;
       acc.videosUsedThisMonth += 1;
       acc.totalVideosCreated += 1;
       jobs.set(jobId, newJob);
@@ -2809,26 +2934,28 @@ automationRouter.post("/api/automation/generate", aiGenerationLimiter, (req: Req
       }
     })();
 
+    const remainingAfter = Math.max(0, dailyLimit - (acc.videosUsedToday || 0));
     return res.json({
       success: true,
       jobs: createdJobs,
-      videosRemaining: Math.max(0, monthlyLimit - acc.videosUsedThisMonth),
+      dailyLimit,
+      videosRemainingToday: remainingAfter,
+      videosRemaining: remainingAfter,
     });
   } finally {
     activeUserLocks.delete(userId);
   }
 });
 
-// 3. RETRY FAILED JOB (FREE — DOES NOT DOUBLE CHARGE QUOTA)
-automationRouter.post("/api/automation/jobs/:id/retry", (req: Request, res: Response) => {
+// 3. RETRY FAILED JOB (FREE — VERIFIED OWNERSHIP)
+automationRouter.post("/api/automation/jobs/:id/retry", requireVerifiedAutomationUser, (req: Request, res: Response) => {
+  const verified = (req as any).verifiedUser as VerifiedFirebaseUser;
   const jobId = String(req.params.id || "");
-  const { userId } = req.body || {};
-
   const job = jobs.get(jobId);
   if (!job) {
     return res.status(404).json({ error: "Job not found." });
   }
-  if (job.userId !== userId) {
+  if (job.userId !== verified.uid) {
     return res.status(403).json({ error: "Unauthorized to retry this job." });
   }
   if (job.status !== "FAILED") {
@@ -2836,14 +2963,15 @@ automationRouter.post("/api/automation/jobs/:id/retry", (req: Request, res: Resp
   }
 
   const acc = getOrCreateAccount(job.userId, job.userEmail);
-  const monthlyLimit = getMonthlyLimit(acc);
-  if (!job.quotaCharged && acc.videosUsedThisMonth >= monthlyLimit) {
+  const dailyLimit = getDailyLimit(acc);
+  if (!job.quotaCharged && (acc.videosUsedToday || 0) >= dailyLimit) {
     return res.status(403).json({
-      error: "Monthly video limit reached. Please upgrade to retry.",
+      error: `Daily video limit (${dailyLimit}/day) reached. Try again after midnight UTC.`,
     });
   }
 
   if (!job.quotaCharged) {
+    acc.videosUsedToday = (acc.videosUsedToday || 0) + 1;
     acc.videosUsedThisMonth += 1;
     acc.totalVideosCreated += 1;
     job.quotaCharged = true;
@@ -2862,11 +2990,12 @@ automationRouter.post("/api/automation/jobs/:id/retry", (req: Request, res: Resp
   return res.json({ success: true, job });
 });
 
-// 4. CONFIGURE OR TOGGLE AUTO MODE SCHEDULE
-automationRouter.post("/api/automation/auto-mode", (req: Request, res: Response) => {
+// 4. CONFIGURE OR TOGGLE AUTO MODE SCHEDULE (Up to 100 videos/day, verified user)
+automationRouter.post("/api/automation/auto-mode", requireVerifiedAutomationUser, (req: Request, res: Response) => {
+  const verified = (req as any).verifiedUser as VerifiedFirebaseUser;
+  const userId = verified.uid;
+  const userEmail = verified.email;
   const {
-    userId,
-    userEmail,
     enabled,
     category,
     platform,
@@ -2876,11 +3005,7 @@ automationRouter.post("/api/automation/auto-mode", (req: Request, res: Response)
     runImmediately = false,
   } = req.body || {};
 
-  if (!userId) {
-    return res.status(401).json({ error: "Please sign in to configure Auto Mode." });
-  }
-
-  const acc = getOrCreateAccount(userId, userEmail || "");
+  const acc = getOrCreateAccount(userId, userEmail);
   const existing = schedules.get(userId);
 
   const validCategories: ContentCategory[] = [
@@ -2901,22 +3026,22 @@ automationRouter.post("/api/automation/auto-mode", (req: Request, res: Response)
     ? platform
     : existing?.platform || "TikTok";
 
-  const clampedPerDay = Math.min(3, Math.max(1, Number(videosPerDay) || 1));
+  const clampedPerDay = Math.min(DAILY_VIDEO_POST_LIMIT, Math.max(1, Number(videosPerDay) || 1));
   const clampedDuration = Math.min(60, Math.max(30, Number(durationSec) || 30));
-  const intervalHours = Math.max(8, Math.floor(24 / clampedPerDay));
+  const intervalMs = Math.max(15 * 60 * 1000, Math.floor((24 * 3600 * 1000) / clampedPerDay));
 
   const schedule: AutoModeSchedule = {
     id: existing?.id || `sched_${userId}`,
     userId,
-    userEmail: userEmail || acc.email,
+    userEmail,
     enabled: Boolean(enabled),
     category: selectedCategory,
     platform: selectedPlatform,
     videosPerDay: clampedPerDay,
     durationSec: clampedDuration,
-    preferredTimeUtc: String(preferredTimeUtc || "09:00"),
+    preferredTimeUtc: String(preferredTimeUtc || "09:00").slice(0, 10),
     lastRunAt: existing?.lastRunAt,
-    nextRunAt: new Date(Date.now() + intervalHours * 3600 * 1000).toISOString(),
+    nextRunAt: new Date(Date.now() + intervalMs).toISOString(),
     totalGenerated: existing?.totalGenerated || 0,
     createdAt: existing?.createdAt || new Date().toISOString(),
   };
@@ -2926,8 +3051,8 @@ automationRouter.post("/api/automation/auto-mode", (req: Request, res: Response)
 
   let triggeredJob: AutomationJob | null = null;
   if (runImmediately && schedule.enabled) {
-    const limit = getMonthlyLimit(acc);
-    if (acc.videosUsedThisMonth < limit) {
+    const dailyLimit = getDailyLimit(acc);
+    if ((acc.videosUsedToday || 0) < dailyLimit) {
       const jobId = `auto_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
       triggeredJob = {
         id: jobId,
@@ -2936,6 +3061,7 @@ automationRouter.post("/api/automation/auto-mode", (req: Request, res: Response)
         category: schedule.category,
         platform: schedule.platform,
         targetDurationSec: schedule.durationSec,
+        variationSeed: acc.totalVideosCreated + Math.floor(Math.random() * 100),
         isAutoMode: true,
         status: "QUEUED",
         progress: 5,
@@ -2944,6 +3070,7 @@ automationRouter.post("/api/automation/auto-mode", (req: Request, res: Response)
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
+      acc.videosUsedToday = (acc.videosUsedToday || 0) + 1;
       acc.videosUsedThisMonth += 1;
       acc.totalVideosCreated += 1;
       schedule.lastRunAt = new Date().toISOString();
@@ -3012,26 +3139,13 @@ automationRouter.post("/api/automation/payment/initiate", (req: Request, res: Re
   });
 });
 
-// 6. CONFIRM PAYMENT (PROVIDER WEBHOOK / UNLOCK CODE / ADMIN CONFIRMATION)
-automationRouter.post("/api/automation/payment/confirm", (req: Request, res: Response) => {
-  const { paymentId, userId, unlockCode, adminEmail, txReference } = req.body || {};
+// 6. CONFIRM PAYMENT (Strict server-side Admin authentication only)
+automationRouter.post("/api/automation/payment/confirm", requireAdminAuth, (req: Request, res: Response) => {
+  const { paymentId, txReference } = req.body || {};
 
   const record = paymentId ? payments.get(String(paymentId)) : undefined;
   if (!record) {
     return res.status(404).json({ error: "Payment record not found." });
-  }
-
-  const isAdmin = isOwnerEmail(adminEmail);
-  const isCodeMatch = unlockCode && String(unlockCode).trim() === record.unlockCode;
-  const isValidRef =
-    txReference &&
-    String(txReference).trim().length >= 5 &&
-    record.userId === userId;
-
-  if (!isAdmin && !isCodeMatch && !isValidRef) {
-    return res.status(403).json({
-      error: "Payment confirmation requires a valid MoMo transaction ID or confirmation code.",
-    });
   }
 
   record.status = "confirmed";

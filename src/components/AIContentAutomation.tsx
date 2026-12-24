@@ -23,7 +23,6 @@ import {
   Sliders,
   ArrowRight,
   RotateCcw,
-  Printer,
 } from 'lucide-react';
 
 import { User } from 'firebase/auth';
@@ -34,7 +33,7 @@ import {
   getCachedPlatformStatus,
   shouldShowSubscriptions,
 } from '../utils/geo';
-import { isAdminUser } from '../utils/subscription';
+import { isAdminUser } from '../utils/admin';
 import AdminVoiceSettingsPanel from './AdminVoiceSettingsPanel';
 
 export type ContentCategory =
@@ -75,6 +74,8 @@ export interface AutomationJob {
   platform: SocialPlatform;
   targetDurationSec: number;
   customTopic?: string;
+  videoStyle?: VideoStyle;
+  videoTone?: VideoTone;
   isAutoMode: boolean;
   status: JobStage;
   progress: number;
@@ -119,6 +120,9 @@ export interface AutomationAccount {
   proExpiresAt?: number;
   currentMonthKey: string;
   videosUsedThisMonth: number;
+  dailyLimit?: number;
+  videosUsedToday?: number;
+  videosRemainingToday?: number;
   monthlyLimit: number;
   videosRemaining: number;
   totalVideosCreated: number;
@@ -148,6 +152,49 @@ const PLATFORMS: { id: SocialPlatform; label: string; ratio: string }[] = [
   { id: 'YouTube Shorts', label: 'YouTube Shorts', ratio: '9:16 Vertical' },
 ];
 
+export type VideoStyle =
+  | 'cinematic_color'
+  | 'noir_mono'
+  | 'breaking_news'
+  | 'cyber_neon'
+  | 'golden_hour'
+  | 'documentary'
+  | 'minimalist'
+  | 'vibrant_pop';
+
+export type VideoTone =
+  | 'inspirational'
+  | 'bold'
+  | 'urgent'
+  | 'educational'
+  | 'storyteller'
+  | 'entertaining';
+
+const VIDEO_STYLE_OPTIONS: { id: 'auto_mix' | VideoStyle; label: string; hint: string }[] = [
+  { id: 'auto_mix', label: 'Auto Mix (Varied)', hint: 'Rotates different looks each video' },
+  { id: 'cinematic_color', label: 'Cinematic Color', hint: 'Rich film blue & gold palette' },
+  { id: 'noir_mono', label: 'Dark Noir B&W', hint: 'High-contrast monochrome' },
+  { id: 'breaking_news', label: 'Breaking News Desk', hint: 'Broadcast red & white' },
+  { id: 'cyber_neon', label: 'Cyber Neon', hint: 'Futuristic cyan & violet' },
+  { id: 'golden_hour', label: 'Golden Hour Warm', hint: 'Warm sunset tones' },
+  { id: 'documentary', label: 'Documentary Classic', hint: 'Clean editorial look' },
+  { id: 'minimalist', label: 'Clean Minimalist', hint: 'Crisp airy typography' },
+  { id: 'vibrant_pop', label: 'Vibrant Pop', hint: 'Bold energetic contrast' },
+];
+
+const VIDEO_TONE_OPTIONS: { id: VideoTone; label: string }[] = [
+  { id: 'bold', label: 'Bold & Direct' },
+  { id: 'inspirational', label: 'Inspirational' },
+  { id: 'urgent', label: 'Urgent / Breaking' },
+  { id: 'educational', label: 'Educational' },
+  { id: 'storyteller', label: 'Storyteller' },
+  { id: 'entertaining', label: 'Entertaining' },
+];
+
+const VIDEO_STYLE_LABELS: Record<string, string> = Object.fromEntries(
+  VIDEO_STYLE_OPTIONS.map((o) => [o.id, o.label])
+);
+
 const JOB_PIPELINE_STAGES: JobStage[] = [
   'QUEUED',
   'GENERATING SCRIPT',
@@ -168,6 +215,8 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
   const [selectedPlatform, setSelectedPlatform] = useState<SocialPlatform>('TikTok');
   const [durationSec, setDurationSec] = useState<number>(30);
   const [videoCount, setVideoCount] = useState<number>(1);
+  const [selectedStyle, setSelectedStyle] = useState<'auto_mix' | VideoStyle>('auto_mix');
+  const [selectedTone, setSelectedTone] = useState<VideoTone>('bold');
   const [customTopic, setCustomTopic] = useState<string>('');
 
   // Auto Mode Form State
@@ -221,14 +270,19 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
     isAdminUser(user);
   const showPaymentsForRegion = false; // All payments removed from site
 
+  const getAuthHeaders = useCallback(async () => {
+    if (!user) return {};
+    const token = await user.getIdToken();
+    return { Authorization: `Bearer ${token}` };
+  }, [user]);
+
   const fetchDashboard = useCallback(
     async (silent = false) => {
-      if (!effectiveUserId) return;
+      if (!user) return;
       if (!silent) setIsLoadingDashboard(true);
       try {
-        const res = await axios.get(
-          `/api/automation/dashboard?userId=${encodeURIComponent(effectiveUserId)}&email=${encodeURIComponent(effectiveEmail)}`
-        );
+        const headers = await getAuthHeaders();
+        const res = await axios.get('/api/automation/dashboard', { headers });
         if (res.data) {
           setAccount(res.data.account);
           setJobs(res.data.jobs || []);
@@ -254,7 +308,7 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
         if (!silent) setIsLoadingDashboard(false);
       }
     },
-    [effectiveUserId, effectiveEmail]
+    [user, getAuthHeaders]
   );
 
   useEffect(() => {
@@ -289,21 +343,26 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
     setIsSubmittingJob(true);
 
     try {
-      const res = await axios.post('/api/automation/generate', {
-        userId: user.uid,
-        userEmail: user.email,
-        category: selectedCategory,
-        platform: selectedPlatform,
-        durationSec,
-        videoCount,
-        customTopic: customTopic.trim() || undefined,
-      });
+      const headers = await getAuthHeaders();
+      const res = await axios.post(
+        '/api/automation/generate',
+        {
+          category: selectedCategory,
+          platform: selectedPlatform,
+          durationSec,
+          videoCount,
+          videoStyle: selectedStyle === 'auto_mix' ? undefined : selectedStyle,
+          videoTone: selectedTone,
+          customTopic: customTopic.trim() || undefined,
+        },
+        { headers }
+      );
 
       if (res.data?.success) {
         setCustomTopic('');
         setFeedbackBanner({
           type: 'success',
-          text: `Queued ${res.data.jobs?.length || 1} vertical 9:16 video(s) for ${selectedPlatform}. Watch the live pipeline below!`,
+          text: `Queued ${res.data.jobs?.length || 1} varied 9:16 video(s) for ${selectedPlatform}. Watch the live pipeline below!`,
         });
         await fetchDashboard(true);
       }
@@ -322,12 +381,11 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
     setRetryingJobId(jobId);
     setFeedbackBanner(null);
     try {
-      await axios.post(`/api/automation/jobs/${jobId}/retry`, {
-        userId: user.uid,
-      });
+      const headers = await getAuthHeaders();
+      await axios.post(`/api/automation/jobs/${jobId}/retry`, {}, { headers });
       setFeedbackBanner({
         type: 'success',
-        text: 'Job restarted without deducting from your monthly video limit.',
+        text: 'Job restarted without deducting from your daily video limit.',
       });
       await fetchDashboard(true);
     } catch (err: any) {
@@ -348,17 +406,20 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
     setIsSavingAuto(true);
     setFeedbackBanner(null);
     try {
-      const res = await axios.post('/api/automation/auto-mode', {
-        userId: user.uid,
-        userEmail: user.email,
-        enabled: runImmediately ? true : autoEnabled,
-        category: autoCategory,
-        platform: autoPlatform,
-        videosPerDay: autoVideosPerDay,
-        durationSec: autoDurationSec,
-        preferredTimeUtc: autoTime,
-        runImmediately,
-      });
+      const headers = await getAuthHeaders();
+      const res = await axios.post(
+        '/api/automation/auto-mode',
+        {
+          enabled: runImmediately ? true : autoEnabled,
+          category: autoCategory,
+          platform: autoPlatform,
+          videosPerDay: autoVideosPerDay,
+          durationSec: autoDurationSec,
+          preferredTimeUtc: autoTime,
+          runImmediately,
+        },
+        { headers }
+      );
 
       if (res.data?.success) {
         setSchedule(res.data.schedule);
@@ -367,7 +428,7 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
           type: 'success',
           text: runImmediately
             ? `Auto Mode activated for ${autoCategory} (${autoVideosPerDay}/day) and first scheduled video queued!`
-            : `Auto Mode schedule saved (${autoCategory} · ${autoVideosPerDay} video/day · ${autoDurationSec}s).`,
+            : `Auto Mode schedule saved (${autoCategory} · ${autoVideosPerDay} video(s)/day · ${autoDurationSec}s).`,
         });
         await fetchDashboard(true);
       }
@@ -551,9 +612,9 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
   });
 
   const currentPlan = account?.plan || 'FREE';
-  const videosRemaining = account ? account.videosRemaining : 3;
-  const monthlyLimit = account ? account.monthlyLimit : 3;
-  const videosCreatedThisMonth = account ? account.videosUsedThisMonth : completedJobs.length;
+  const dailyLimit = account?.dailyLimit ?? account?.monthlyLimit ?? 100;
+  const videosRemaining = account?.videosRemainingToday ?? account?.videosRemaining ?? dailyLimit;
+  const videosCreatedToday = account?.videosUsedToday ?? 0;
 
   return (
     <div className="w-full max-w-7xl mx-auto px-4 py-6 space-y-8">
@@ -611,14 +672,6 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
               <span>Admin Voice Settings</span>
             </button>
           )}
-          <button
-            onClick={() => window.dispatchEvent(new CustomEvent('navigate', { detail: 'promo' }))}
-            className="px-3.5 py-2 text-xs sm:text-sm font-bold rounded-lg transition-all flex items-center gap-1.5 text-yellow-400 hover:text-yellow-300 hover:bg-yellow-500/10 border border-yellow-500/20"
-            title="Create and print physical promotional flyers"
-          >
-            <Printer className="w-4 h-4 text-yellow-400" />
-            <span>Physical Flyer Studio</span>
-          </button>
         </div>
       </div>
 
@@ -682,12 +735,12 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
         </div>
 
         <div className="bg-[#12161f] border border-white/10 rounded-2xl p-4 space-y-1">
-          <span className="text-xs text-gray-400 font-medium">Remaining This Month</span>
+          <span className="text-xs text-gray-400 font-medium">Daily Posts Remaining</span>
           <div className="text-2xl font-black text-blue-400 font-mono">
-            {videosRemaining} <span className="text-sm text-gray-500 font-normal">/ {monthlyLimit}</span>
+            {videosRemaining} <span className="text-sm text-gray-500 font-normal">/ {dailyLimit}</span>
           </div>
           <p className="text-xs text-gray-500">
-            {videosCreatedThisMonth} used this month
+            {videosCreatedToday} posted today · resets daily
           </p>
         </div>
 
@@ -825,24 +878,61 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
 
               <div className="space-y-2">
                 <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
-                  4. Number of Videos to Create
+                  4. Videos to Create (Batch)
                 </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {[1, 2, 3].map((cnt) => (
+                <div className="grid grid-cols-5 gap-1.5">
+                  {[1, 2, 3, 5, 10].map((cnt) => (
                     <button
                       key={cnt}
                       type="button"
                       onClick={() => setVideoCount(cnt)}
-                      className={`py-2.5 px-3 rounded-xl border text-sm font-bold transition-all ${
+                      className={`py-2.5 px-2 rounded-xl border text-xs sm:text-sm font-bold transition-all ${
                         videoCount === cnt
                           ? 'bg-blue-600 text-white border-blue-500'
                           : 'bg-[#0b0e14] border-white/10 text-gray-300 hover:border-white/25'
                       }`}
                     >
-                      {cnt} {cnt === 1 ? 'Video' : 'Videos'}
+                      {cnt}
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+
+            {/* Step 5: Visual Style & Voice Tone for Varied Videos */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  5. Visual Style
+                </label>
+                <select
+                  value={selectedStyle}
+                  onChange={(e) => setSelectedStyle(e.target.value as 'auto_mix' | VideoStyle)}
+                  className="w-full px-3.5 py-2.5 bg-[#0b0e14] border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-blue-500"
+                >
+                  {VIDEO_STYLE_OPTIONS.map((styleOpt) => (
+                    <option key={styleOpt.id} value={styleOpt.id}>
+                      {styleOpt.label} — {styleOpt.hint}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  6. Narration Tone
+                </label>
+                <select
+                  value={selectedTone}
+                  onChange={(e) => setSelectedTone(e.target.value as VideoTone)}
+                  className="w-full px-3.5 py-2.5 bg-[#0b0e14] border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-blue-500"
+                >
+                  {VIDEO_TONE_OPTIONS.map((toneOpt) => (
+                    <option key={toneOpt.id} value={toneOpt.id}>
+                      {toneOpt.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -933,7 +1023,7 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
 
               <div className="flex items-center justify-between text-xs text-gray-400 px-1">
                 <span>
-                  Uses {videoCount} generation(s) · {videosRemaining} remaining this month
+                  Uses {videoCount} post(s) · {videosRemaining} of {dailyLimit} remaining today
                 </span>
                 <button
                   type="button"
@@ -1124,8 +1214,12 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
                   className="w-full px-4 py-3 bg-[#0b0e14] border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-blue-500"
                 >
                   <option value={1}>1 video per day</option>
-                  <option value={2}>2 videos per day</option>
                   <option value={3}>3 videos per day</option>
+                  <option value={5}>5 videos per day</option>
+                  <option value={10}>10 videos per day</option>
+                  <option value={20}>20 videos per day</option>
+                  <option value={50}>50 videos per day</option>
+                  <option value={100}>100 videos per day (Max)</option>
                 </select>
               </div>
 
@@ -1296,6 +1390,14 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
                         <span>{job.platform}</span>
                         <span aria-hidden="true">·</span>
                         <span>{job.targetDurationSec}s</span>
+                        {job.videoStyle && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-purple-300 truncate">
+                              {VIDEO_STYLE_LABELS[job.videoStyle] || job.videoStyle}
+                            </span>
+                          </>
+                        )}
                         {job.isAutoMode && (
                           <>
                             <span aria-hidden="true">·</span>

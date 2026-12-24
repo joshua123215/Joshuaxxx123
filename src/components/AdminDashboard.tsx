@@ -3,7 +3,7 @@ import { collection, getDocs, query, orderBy } from 'firebase/firestore';
 import axios from 'axios';
 import { auth, db } from '../lib/firebase';
 import {
-  Users, Mail, ShieldCheck, RefreshCw, Printer, Download, CheckCircle,
+  Users, Mail, ShieldCheck, RefreshCw, Download, CheckCircle,
   Activity, Newspaper, Film, HardDrive, Video, CreditCard, BarChart3, Clock, Check, X
 } from 'lucide-react';
 import { ADMIN_EMAIL } from '../utils/subscription';
@@ -112,10 +112,12 @@ export default function AdminDashboard() {
     setLoading(true);
     setError('');
     try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+      const authHeaders = idToken ? { Authorization: `Bearer ${idToken}` } : {};
       const [usersResult, statsResult] = await Promise.allSettled([
         getDocs(query(collection(db, 'users'), orderBy('createdAt', 'desc'))),
         axios.get<DeliveryStatsPayload>('/api/admin/delivery-stats', {
-          headers: { 'x-admin-email': activeAdminEmail }
+          headers: authHeaders
         })
       ]);
 
@@ -148,10 +150,11 @@ export default function AdminDashboard() {
   const handleTransactionAction = async (transactionId: string, action: 'approve' | 'reject') => {
     setTxBusyId(transactionId);
     try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
       await axios.post(
         '/api/payment/admin/action',
         { transactionId, action },
-        { headers: { 'x-admin-email': activeAdminEmail } }
+        { headers: idToken ? { Authorization: `Bearer ${idToken}` } : {} }
       );
       await fetchAllAdminData();
     } catch (err) {
@@ -532,50 +535,6 @@ export default function AdminDashboard() {
 
       {/* Admin AI Voice Controls */}
       <AdminVoiceSettingsPanel adminEmail={activeAdminEmail} />
-
-      {/* Physical Promotion & Street Marketing Flyers */}
-      <div className="bg-gradient-to-r from-[#0d1627] via-[#111f38] to-[#0a1322] rounded-3xl p-6 border border-blue-500/30 shadow-2xl space-y-4 relative overflow-hidden">
-        <div className="absolute top-0 right-0 w-80 h-80 bg-yellow-500/10 blur-[90px] pointer-events-none rounded-full" />
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 relative z-10">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="p-2 rounded-xl bg-yellow-500/20 text-yellow-400 border border-yellow-500/30">
-                <Printer className="w-5 h-5" />
-              </span>
-              <div>
-                <h3 className="font-extrabold text-white text-lg tracking-tight">
-                  Physical Promotion Posters &amp; Handout Flyers
-                </h3>
-                <span className="text-[10px] bg-red-600/30 text-red-300 font-bold px-2 py-0.5 rounded-full border border-red-500/40 uppercase">
-                  First 1,000 Founding Readers Campaign
-                </span>
-              </div>
-            </div>
-            <p className="text-xs text-gray-300 max-w-2xl mt-1">
-              Generate, customize, and print high-resolution 300-DPI A4 posters and street handouts for campuses, cafes, sports arenas, and community noticeboards with scannable QR codes linked to <strong className="text-white">globalnews.site</strong>.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 self-start sm:self-auto flex-shrink-0">
-            <a
-              href="/promo-poster-reference.png"
-              download="globalnews-founding-readers-original.png"
-              className="px-3.5 py-2.5 bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5"
-              title="Download original reference graphic file"
-            >
-              <Download className="w-4 h-4" />
-              <span>Original PNG</span>
-            </a>
-            <button
-              onClick={() => window.dispatchEvent(new CustomEvent('navigate', { detail: 'promo' }))}
-              className="px-5 py-2.5 bg-gradient-to-r from-yellow-500 to-amber-600 hover:from-yellow-400 hover:to-amber-500 text-black font-extrabold rounded-xl text-xs transition-all shadow-lg shadow-yellow-500/20 flex items-center gap-2 cursor-pointer"
-            >
-              <Printer className="w-4 h-4 text-black" />
-              <span>Open Flyer Studio &amp; Print</span>
-            </button>
-          </div>
-        </div>
-      </div>
 
       {/* USERS TABLE */}
       <div className="bg-[#1a1a1a] rounded-3xl border border-white/5 overflow-hidden shadow-lg">

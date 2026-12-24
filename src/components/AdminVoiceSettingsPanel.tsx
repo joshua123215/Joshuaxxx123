@@ -10,6 +10,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import axios from 'axios';
+import { auth } from '../lib/firebase';
 
 export interface ElevenLabsVoiceOption {
   voiceId: string;
@@ -99,13 +100,16 @@ export default function AdminVoiceSettingsPanel({
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
+  const getAdminHeaders = async () => {
+    const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  };
+
   const fetchVoiceSettings = async () => {
     setLoading(true);
-    const activeAdmin = adminEmail || 'joshuaocansey731@gmail.com';
     try {
-      const res = await axios.get('/api/automation/admin/voice-settings', {
-        headers: { 'x-admin-email': activeAdmin }
-      });
+      const headers = await getAdminHeaders();
+      const res = await axios.get('/api/automation/admin/voice-settings', { headers });
       if (res.data) {
         const s: AdminVoiceSettings = res.data.settings;
         if (s) {
@@ -152,10 +156,9 @@ export default function AdminVoiceSettingsPanel({
     e.preventDefault();
     setSaving(true);
     setBanner(null);
-    const activeAdmin = adminEmail || 'joshuaocansey731@gmail.com';
     try {
+      const headers = await getAdminHeaders();
       const res = await axios.post('/api/automation/admin/voice-settings', {
-        adminEmail: activeAdmin,
         defaultVoiceId: selectedVoiceId,
         defaultVoiceName: selectedVoiceName,
         modelId,
@@ -164,9 +167,7 @@ export default function AdminVoiceSettingsPanel({
         style,
         speed,
         useSpeakerBoost,
-      }, {
-        headers: { 'x-admin-email': activeAdmin }
-      });
+      }, { headers });
       if (res.data?.success) {
         setBanner({
           type: 'success',
@@ -195,10 +196,9 @@ export default function AdminVoiceSettingsPanel({
   const handleTestSelectedVoice = async () => {
     setTesting(true);
     setBanner(null);
-    const activeAdmin = adminEmail || 'joshuaocansey731@gmail.com';
     try {
+      const headers = await getAdminHeaders();
       const res = await axios.post('/api/automation/admin/voice-test', {
-        adminEmail: activeAdmin,
         sampleText,
         voiceId: selectedVoiceId,
         voiceName: selectedVoiceName,
@@ -208,9 +208,7 @@ export default function AdminVoiceSettingsPanel({
         style,
         speed,
         useSpeakerBoost,
-      }, {
-        headers: { 'x-admin-email': activeAdmin }
-      });
+      }, { headers });
       if (res.data?.success && res.data.audioUrl) {
         const cacheBustedUrl = `${res.data.audioUrl}?t=${Date.now()}`;
         setTestAudioUrl(cacheBustedUrl);

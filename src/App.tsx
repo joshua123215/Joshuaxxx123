@@ -19,9 +19,7 @@ const Bookmarks = React.lazy(() => import('./components/Bookmarks'));
 const Profile = React.lazy(() => import('./components/Profile'));
 const SearchNews = React.lazy(() => import('./components/SearchNews'));
 const Explore = React.lazy(() => import('./components/Explore'));
-const AdFreeMovies = React.lazy(() => import('./components/AdFreeMovies'));
 const AIContentAutomation = React.lazy(() => import('./components/AIContentAutomation'));
-const PromoPosterStudio = React.lazy(() => import('./components/PromoPosterStudio'));
 
 const NEWS_STORAGE_PREFIX = 'gns_news_cache_v1:';
 const NEWS_STORAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -56,10 +54,8 @@ function writeCachedNewsToStorage(category: string, items: any[]) {
 
 export default function App() {
   const resolveViewFromHash = (hash: string) => {
-    if (hash === '#promo' || hash === '#promotion') return 'promo';
     if (hash === '#automation') return 'automation';
     if (hash === '#movies' || hash.startsWith('#movies?')) return 'movies';
-    if (hash === '#adfree' || hash.startsWith('#adfree?')) return 'adfree';
     if (hash === '#explore') return 'explore';
     if (hash === '#saved') return 'saved';
     if (hash === '#profile') return 'profile';
@@ -86,6 +82,7 @@ export default function App() {
   const [newsItems, setNewsItems] = useState<any[]>(() => initialCache?.items || []);
   const [isLoadingNews, setIsLoadingNews] = useState(() => !initialCache?.items?.length);
   const [selectedArticle, setSelectedArticle] = useState<any>(null);
+  const [searchQuerySeed, setSearchQuerySeed] = useState<string>('');
   const cachedNewsRef = useRef<Record<string, any[]>>(
     initialCache?.items ? { [activeCategory]: initialCache.items } : {}
   );
@@ -166,9 +163,7 @@ export default function App() {
   useEffect(() => {
     if (currentView && currentView !== 'news' && currentView !== 'article') {
       const currentHash = window.location.hash;
-      const preservesParams =
-        (currentView === 'movies' && currentHash.startsWith('#movies?')) ||
-        (currentView === 'adfree' && currentHash.startsWith('#adfree?'));
+      const preservesParams = currentView === 'movies' && currentHash.startsWith('#movies?');
       if (!preservesParams && currentHash !== `#${currentView}`) {
         window.location.hash = currentView;
       }
@@ -274,22 +269,27 @@ export default function App() {
     setCurrentView('article');
   };
 
+  const handleExploreTopic = (topic: string) => {
+    setSearchQuerySeed(topic);
+    setCurrentView('search');
+  };
+
   const renderContent = () => {
     switch (currentView) {
-      case 'promo':
-      case 'promotion':
-        return <PromoPosterStudio onBack={() => setCurrentView('news')} />;
       case 'automation':
         return <AIContentAutomation user={user} onOpenAuth={() => setIsAuthModalOpen(true)} />;
-
-      case 'adfree':
-        return <AdFreeMovies user={user} />;
       case 'movies':
         return <MovieSearch />;
       case 'search':
-        return <SearchNews onArticleClick={handleArticleClick} />;
+        return <SearchNews onArticleClick={handleArticleClick} initialQuery={searchQuerySeed} />;
       case 'explore':
-        return <Explore onArticleClick={handleArticleClick} trendingNews={newsItems} />;
+        return (
+          <Explore
+            onArticleClick={handleArticleClick}
+            trendingNews={newsItems}
+            onTopicSelect={handleExploreTopic}
+          />
+        );
       case 'saved':
         return <Bookmarks user={user} onArticleClick={handleArticleClick} />;
       case 'profile':
@@ -355,7 +355,7 @@ export default function App() {
       <GlobalMenu />
       {showDeferredWidgets && (
         <Suspense fallback={null}>
-          <PushNotification />
+          <PushNotification newsItems={newsItems} onArticleClick={handleArticleClick} />
         </Suspense>
       )}
       
@@ -402,9 +402,9 @@ export default function App() {
 
         <button 
           onClick={() => setCurrentView('movies')}
-          className={`flex flex-col items-center gap-1 p-2 ${currentView === 'movies' || currentView === 'adfree' ? 'text-white' : 'text-gray-500 hover:text-gray-300'}`}
+          className={`flex flex-col items-center gap-1 p-2 ${currentView === 'movies' ? 'text-white' : 'text-gray-500 hover:text-gray-300'}`}
         >
-          <Film className={`w-6 h-6 ${currentView === 'movies' || currentView === 'adfree' ? 'fill-current' : ''}`} />
+          <Film className={`w-6 h-6 ${currentView === 'movies' ? 'fill-current' : ''}`} />
           <span className="text-[10px] font-medium">Movies</span>
         </button>
 

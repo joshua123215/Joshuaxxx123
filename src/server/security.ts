@@ -139,45 +139,15 @@ export function isSafePublicUrl(rawUrl: string): { safe: boolean; reason?: strin
 // CHECK 01 & CHECK 09: ADMIN ROUTE LOCKDOWN & AUTHENTICATION
 // ============================================================================
 export function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization || "";
-  const adminEmailHeader = (req.headers["x-admin-email"] as string) || "";
-  const adminSecretHeader = (req.headers["x-admin-secret"] as string) || "";
-
-  // Check secret bypass (e.g. CLI or internal cron)
-  if (adminSecretHeader && adminSecretHeader === ADMIN_API_SECRET) {
-    return next();
-  }
-
-  // Check email in headers or Bearer token payload
-  if (isAuthorizedAdminEmail(adminEmailHeader)) {
-    return next();
-  }
-
-  // Check bearer token / email token if provided
-  if (authHeader.startsWith("Bearer ")) {
-    const token = authHeader.slice(7).trim();
-    // In our client-server setup, if token matches authorized email or secret
-    if (isAuthorizedAdminEmail(token) || token === ADMIN_API_SECRET) {
-      return next();
-    }
-  }
-
-  // Check session body for administrative operations
-  const bodyEmail = req.body?.adminEmail || req.query?.adminEmail;
-  if (bodyEmail && isAuthorizedAdminEmail(String(bodyEmail))) {
-    return next();
-  }
-
-  logSecurityEvent("UNAUTHORIZED_ADMIN_ACCESS_ATTEMPT", {
-    path: req.path,
-    ip: req.ip || req.socket.remoteAddress,
-    method: req.method,
-  }, "warn");
-
-  return res.status(403).json({
-    error: "Access denied. Administrator privileges required.",
-    code: "ADMIN_AUTH_REQUIRED",
-  });
+  import("./firebaseAuthVerify.js")
+    .then((mod) => mod.requireStrictAdminAuth(req, res, next))
+    .catch((err) => {
+      console.error("[Security] Admin authentication verifier error:", err?.message || err);
+      return res.status(500).json({
+        error: "Authentication service temporarily unavailable.",
+        code: "AUTH_VERIFICATION_ERROR",
+      });
+    });
 }
 
 // ============================================================================

@@ -3,6 +3,7 @@ import nodemailer from "nodemailer";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import net from "net";
 import {
   requireAdminAuth,
   paymentLimiter,
@@ -635,12 +636,22 @@ paymentRouter.get("/api/platform-status", async (req: Request, res: Response) =>
   const clientIp = typeof forwarded === "string" ? forwarded.split(",")[0].trim() : req.socket.remoteAddress || "";
   
   let country = (req.headers["cf-ipcountry"] as string) || (req.headers["x-country-code"] as string) || "";
-  if (!country && clientIp && clientIp !== "127.0.0.1" && clientIp !== "::1" && !clientIp.startsWith("10.") && !clientIp.startsWith("192.168.")) {
+  const isValidPublicIp =
+    net.isIP(clientIp) !== 0 &&
+    clientIp !== "127.0.0.1" &&
+    clientIp !== "::1" &&
+    !clientIp.startsWith("10.") &&
+    !clientIp.startsWith("192.168.") &&
+    !clientIp.startsWith("169.254.") &&
+    !/^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(clientIp);
+  if (!country && isValidPublicIp) {
     try {
-      const geoRes = await fetch(`https://api.country.is/${clientIp}`);
+      const geoRes = await fetch(`https://api.country.is/${encodeURIComponent(clientIp)}`, {
+        signal: AbortSignal.timeout(3000),
+      });
       if (geoRes.ok) {
         const geoData = await geoRes.json();
-        country = geoData.country || "";
+        country = typeof geoData.country === "string" ? geoData.country : "";
       }
     } catch {
       // fallback smoothly
@@ -664,10 +675,11 @@ paymentRouter.get("/api/platform-status", async (req: Request, res: Response) =>
 });
 
 paymentRouter.post("/api/platform-status/sync", (req: Request, res: Response) => {
-  const { count } = req.body;
-  if (typeof count === "number" && count >= 0) {
-    if (count > platformStats.totalUsers) {
-      platformStats.totalUsers = Math.min(1000000, count);
+  const { count } = req.body || {};
+  if (typeof count === "number" && Number.isFinite(count) && count >= 0) {
+    const safeCount = Math.min(1000000, Math.floor(count));
+    if (safeCount > platformStats.totalUsers) {
+      platformStats.totalUsers = safeCount;
       persistStats();
     }
   }

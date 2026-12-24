@@ -136,21 +136,21 @@ export default function NewsFeed({ newsItems, isLoading, hasError, onArticleClic
                     className="bg-[#1a1a1a] rounded-3xl overflow-hidden shadow-lg border border-white/5 hover:border-white/20 transition-all duration-300 cursor-pointer flex flex-col group h-full"
                   >
                     <div className="relative h-56 overflow-hidden bg-gradient-to-br from-gray-800 to-[#0a0a0a]">
-                      {cardImageSrc ? (
+                      <div className="absolute inset-0 flex items-center justify-center">
+                        <svg className="w-14 h-14 text-white/10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9a2 2 0 00-2-2h-2m-4-3H9M7 16h6M7 8h6v4H7V8z"></path></svg>
+                      </div>
+                      {cardImageSrc && (
                         <img
                           src={cardImageSrc}
                           alt={item.title}
                           loading="lazy"
                           decoding="async"
-                          className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
+                          referrerPolicy="no-referrer"
+                          className="relative z-[1] w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
                           onError={(e) => { e.currentTarget.style.display = 'none'; }}
                         />
-                      ) : (
-                        <div className="absolute inset-0 flex items-center justify-center">
-                           <svg className="w-16 h-16 text-white/10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9a2 2 0 00-2-2h-2m-4-3H9M7 16h6M7 8h6v4H7V8z"></path></svg>
-                        </div>
                       )}
-                      <div className="absolute top-4 left-4">
+                      <div className="absolute top-4 left-4 z-10">
                         <span className="px-3 py-1 bg-black/60 backdrop-blur-md text-white text-[10px] font-bold rounded-full uppercase tracking-wider">
                           {item.source}
                         </span>
