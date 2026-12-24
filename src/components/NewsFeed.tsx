@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Loader2, RefreshCw, MoreVertical, Bookmark, Clock, Share2, MoreHorizontal, Image as ImageIcon, FileText } from "lucide-react";
+import React from "react";
+import { RefreshCw, Bookmark, Clock, Share2, MoreHorizontal, Image as ImageIcon, FileText } from "lucide-react";
 import CategoryNav from "./CategoryNav";
 import HeroStory from "./HeroStory";
 import { downloadNativeImage, downloadNativePDF } from "../utils/download";

@@ -3,14 +3,12 @@ import { Home, Film, Loader2, Compass, User as UserIcon, Video } from 'lucide-re
 import GlobalMenu from './components/GlobalMenu';
 import GlobalHeader from './components/GlobalHeader';
 import ErrorBoundary from './components/ErrorBoundary';
-import ActiveDownloadsBar from './components/ActiveDownloadsBar';
 import NewsFeed from './components/NewsFeed';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import { auth } from './lib/firebase';
-import { isAdminUser } from './utils/subscription';
+import type { User } from 'firebase/auth';
+import { isAdminUser } from './utils/admin';
 import { fetchPlatformStatus } from './utils/geo';
-import axios from 'axios';
 
+const ActiveDownloadsBar = React.lazy(() => import('./components/ActiveDownloadsBar'));
 const PushNotification = React.lazy(() => import('./components/PushNotification'));
 const LiveBroadcasts = React.lazy(() => import('./components/LiveBroadcasts'));
 const AuthModal = React.lazy(() => import('./components/AuthModal'));
@@ -94,25 +92,75 @@ export default function App() {
   const inFlightCategoryRef = useRef<string | null>(null);
   const [newsError, setNewsError] = useState(false);
 
+  const [showDeferredWidgets, setShowDeferredWidgets] = useState(false);
+  const [hasDriveJobs, setHasDriveJobs] = useState(() => {
+    try {
+      const raw = localStorage.getItem('gn_tracked_drive_jobs_v1');
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const syncDriveBar = () => {
+      try {
+        const raw = localStorage.getItem('gn_tracked_drive_jobs_v1');
+        const parsed = raw ? JSON.parse(raw) : [];
+        setHasDriveJobs(Array.isArray(parsed) && parsed.length > 0);
+      } catch {
+        setHasDriveJobs(false);
+      }
+    };
+    window.addEventListener('gn-drive-jobs-changed', syncDriveBar);
+    return () => window.removeEventListener('gn-drive-jobs-changed', syncDriveBar);
+  }, []);
+
   useEffect(() => {
     const statusTimer = setTimeout(() => {
       fetchPlatformStatus();
-    }, 1500);
+    }, 2000);
+    const widgetTimer = setTimeout(() => {
+      setShowDeferredWidgets(true);
+    }, 2500);
     const handleStatusChanged = () => {
       setUser(prev => (prev ? { ...prev } as User : null));
     };
     window.addEventListener('platform-status-changed', handleStatusChanged);
     return () => {
       clearTimeout(statusTimer);
+      clearTimeout(widgetTimer);
       window.removeEventListener('platform-status-changed', handleStatusChanged);
     };
   }, []);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+
+    const initAuth = async () => {
+      try {
+        const [{ onAuthStateChanged }, { auth }] = await Promise.all([
+          import('firebase/auth'),
+          import('./lib/firebaseAuth'),
+        ]);
+        if (cancelled) return;
+        unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+          setUser(currentUser);
+        });
+      } catch (err) {
+        console.warn('Auth initialization deferred error:', err);
+      }
+    };
+
+    const timer = setTimeout(initAuth, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      if (unsubscribe) unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -174,22 +222,28 @@ export default function App() {
 
     try {
       for (let attempt = 0; attempt < 3; attempt++) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), attempt === 0 ? 18000 : 25000);
         try {
-          const res = await axios.get(requestUrl, {
-            timeout: attempt === 0 ? 18000 : 25000,
-          });
-          if (Array.isArray(res.data) && res.data.length > 0) {
-            cachedNewsRef.current[category] = res.data;
-            writeCachedNewsToStorage(category, res.data);
-            setNewsItems(res.data);
+          const response = await fetch(requestUrl, { signal: controller.signal });
+          clearTimeout(timeoutId);
+          if (!response.ok) {
+            throw new Error(`News HTTP ${response.status}`);
+          }
+          const data = await response.json();
+          if (Array.isArray(data) && data.length > 0) {
+            cachedNewsRef.current[category] = data;
+            writeCachedNewsToStorage(category, data);
+            setNewsItems(data);
             setNewsError(false);
             return;
           }
-          if (Array.isArray(res.data) && res.data.length === 0 && attempt === 2) {
+          if (Array.isArray(data) && data.length === 0 && attempt === 2) {
             if (!instantItems?.length) setNewsError(true);
             return;
           }
         } catch (err) {
+          clearTimeout(timeoutId);
           lastError = err;
           if (attempt < 2) {
             await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1)));
@@ -299,9 +353,11 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-white font-sans selection:bg-blue-500/30 pb-20 lg:pb-0 relative flex flex-col">
       <GlobalMenu />
-      <Suspense fallback={null}>
-        <PushNotification />
-      </Suspense>
+      {showDeferredWidgets && (
+        <Suspense fallback={null}>
+          <PushNotification />
+        </Suspense>
+      )}
       
       {/* Hide header on article view for immersive reading */}
       {currentView !== 'article' && (
@@ -314,7 +370,11 @@ export default function App() {
       )}
       
       <main className="flex-1 w-full max-w-7xl mx-auto min-h-screen pt-4 pb-24">
-        <ActiveDownloadsBar />
+        {hasDriveJobs && (
+          <Suspense fallback={null}>
+            <ActiveDownloadsBar />
+          </Suspense>
+        )}
         <ErrorBoundary>
           <Suspense fallback={<div className="flex items-center justify-center min-h-[50vh]"><Loader2 className="w-8 h-8 text-blue-500 animate-spin" /></div>}>
             {renderContent()}
@@ -369,9 +429,11 @@ export default function App() {
         </button>
       </div>
 
-      <Suspense fallback={null}>
-        <LiveBroadcasts />
-      </Suspense>
+      {showDeferredWidgets && (
+        <Suspense fallback={null}>
+          <LiveBroadcasts />
+        </Suspense>
+      )}
       {isAuthModalOpen && (
         <Suspense fallback={null}>
           <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} />

@@ -1,7 +1,6 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
-import { getMessaging, isSupported } from 'firebase/messaging';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const SCOPES = [
@@ -10,7 +9,7 @@ export const SCOPES = [
 
 export const DEFAULT_GOOGLE_DRIVE_EMAIL = 'joshuaocansey731@gmail.com';
 
-const app = initializeApp(firebaseConfig);
+const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 const databaseId = (firebaseConfig as Record<string, any>).firestoreDatabaseId;
 export const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
@@ -21,6 +20,7 @@ googleProvider.setCustomParameters({
 });
 
 export const messaging = async () => {
+  const { getMessaging, isSupported } = await import('firebase/messaging');
   const supported = await isSupported();
   if (supported) {
     return getMessaging(app);

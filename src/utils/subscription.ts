@@ -1,13 +1,8 @@
-import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../lib/firebase';
-import { User } from 'firebase/auth';
-import { shouldShowSubscriptions, MIN_USERS_FOR_PAYWALL } from './geo';
+import type { User } from 'firebase/auth';
+import { MIN_USERS_FOR_PAYWALL } from './geo';
+import { ADMIN_EMAIL, ADMIN_EMAILS, isAdminUser } from './admin';
 
-export const ADMIN_EMAIL = 'joshuaocansey731@gmail.com';
-export const ADMIN_EMAILS = [
-  'joshuaocansey731@gmail.com',
-  'joshuaocansey66@gmail.com'
-];
+export { ADMIN_EMAIL, ADMIN_EMAILS, isAdminUser };
 export const MERCHANT_NAME = 'Global News';
 export const MERCHANT_ACCOUNT = 'Global News Online';
 export const GHANA_MOMO_NUMBER = '0507553110';
@@ -60,15 +55,7 @@ export interface UserTrialState {
   limit: number;
 }
 
-/**
- * Checks if a user is the platform administrator.
- * Admins are EXEMPT from all charges and never paywalled.
- */
-export const isAdminUser = (user: User | any | null): boolean => {
-  if (!user) return false;
-  const email = (user.email || '').toLowerCase().trim();
-  return ADMIN_EMAILS.some(e => e.toLowerCase() === email) || user.role === 'admin';
-};
+
 
 export const isUserSubscribed = (_user: User | any | null, _userDocData?: any): boolean => {
   return true; // All payments removed - unlimited access for all users
@@ -130,6 +117,10 @@ export const activate30DayPass = async (
   // Save to Firestore if user is authenticated
   if (user && user.uid) {
     try {
+      const [{ doc, setDoc, serverTimestamp }, { db }] = await Promise.all([
+        import('firebase/firestore'),
+        import('../lib/firebase'),
+      ]);
       const userRef = doc(db, 'users', user.uid);
       await setDoc(
         userRef,

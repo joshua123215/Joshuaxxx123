@@ -1,7 +1,7 @@
 import React from 'react';
 import { Bell, Search, ShieldCheck } from 'lucide-react';
-import { User } from 'firebase/auth';
-import { isAdminUser } from '../utils/subscription';
+import type { User } from 'firebase/auth';
+import { isAdminUser } from '../utils/admin';
 
 interface GlobalHeaderProps {
   onSearchClick: () => void;

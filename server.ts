@@ -2041,6 +2041,48 @@ const ogImageCache = new Map<string, { url: string | null; expiresAt: number }>(
 const OG_HIT_TTL_MS = 60 * 60 * 1000;
 const OG_MISS_TTL_MS = 10 * 60 * 1000;
 
+function decodeHtmlEntities(value: string): string {
+  return String(value || "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&#38;/g, "&")
+    .replace(/&#x26;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function optimizeExternalImageUrl(rawUrl: string): string {
+  const cleaned = decodeHtmlEntities(rawUrl).trim();
+  try {
+    const parsed = new URL(cleaned);
+    const host = parsed.hostname.toLowerCase();
+
+    // Al Jazeera WordPress images default to 1920x1080 (~185-340 KB) -> 640x360 q70 (~18 KB)
+    if (host.endsWith("aljazeera.com") && parsed.pathname.includes("/wp-content/uploads/")) {
+      parsed.searchParams.set("resize", "640,360");
+      parsed.searchParams.set("quality", "70");
+      return parsed.toString();
+    }
+
+    // BBC news images -> 624px sharp & mobile-friendly
+    if (host === "ichef.bbci.co.uk") {
+      return parsed.toString().replace(/\/standard\/(?:240|800|976|1024)\//, "/standard/624/");
+    }
+
+    // MyJoyOnline serves huge uncompressed PNG/JPEG screenshots (230-450 KB) -> Jetpack 640px JPEG (~33 KB)
+    if (
+      host === "www.myjoyonline.com" &&
+      parsed.pathname.includes("/wp-content/uploads/") &&
+      /\.(png|jpe?g)$/i.test(parsed.pathname)
+    ) {
+      return `https://i0.wp.com/${host}${parsed.pathname}?w=640&ssl=1`;
+    }
+
+    return parsed.toString();
+  } catch {
+    return cleaned;
+  }
+}
+
 function extractOgImageFromHtml(html: string, baseUrl: string): string | null {
   const patterns = [
     /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
@@ -2052,14 +2094,44 @@ function extractOgImageFromHtml(html: string, baseUrl: string): string | null {
     const match = html.match(re);
     if (match?.[1]) {
       try {
-        const resolved = new URL(match[1], baseUrl).toString();
-        if (isSafePublicUrl(resolved).safe) return resolved;
+        const decoded = decodeHtmlEntities(match[1]);
+        const resolved = new URL(decoded, baseUrl).toString();
+        const optimized = optimizeExternalImageUrl(resolved);
+        if (isSafePublicUrl(optimized).safe) return optimized;
       } catch {
         // ignore invalid URL
       }
     }
   }
   return null;
+}
+
+async function resolveOgImageForUrl(targetUrl: string): Promise<string | null> {
+  const safety = isSafePublicUrl(targetUrl);
+  if (!safety.safe) return null;
+
+  const cached = ogImageCache.get(targetUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.url;
+  }
+
+  const response = await safeFetchPublicUrl(targetUrl, {
+    timeoutMs: 4500,
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
+  });
+  const html = await readHeadChunk(response, 65536);
+  const imgUrl = extractOgImageFromHtml(html, targetUrl);
+
+  if (ogImageCache.size > 500) {
+    const firstKey = ogImageCache.keys().next().value;
+    if (firstKey) ogImageCache.delete(firstKey);
+  }
+
+  ogImageCache.set(targetUrl, {
+    url: imgUrl,
+    expiresAt: Date.now() + (imgUrl ? OG_HIT_TTL_MS : OG_MISS_TTL_MS),
+  });
+  return imgUrl;
 }
 
 async function readHeadChunk(response: globalThis.Response, maxBytes = 65536): Promise<string> {
@@ -2107,26 +2179,13 @@ app.get('/api/og-image', async (req, res) => {
       return res.status(404).send('No image found');
     }
 
-    const response = await safeFetchPublicUrl(targetUrl, {
-       timeoutMs: 4500,
-       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
-    });
-    const html = await readHeadChunk(response, 65536);
-    const imgUrl = extractOgImageFromHtml(html, targetUrl);
-
-    // Keep cache bounded
-    if (ogImageCache.size > 500) {
-      const firstKey = ogImageCache.keys().next().value;
-      if (firstKey) ogImageCache.delete(firstKey);
-    }
+    const imgUrl = await resolveOgImageForUrl(targetUrl);
 
     if (imgUrl) {
-       ogImageCache.set(targetUrl, { url: imgUrl, expiresAt: Date.now() + OG_HIT_TTL_MS });
        res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=3600");
        return res.redirect(302, imgUrl);
     }
 
-    ogImageCache.set(targetUrl, { url: null, expiresAt: Date.now() + OG_MISS_TTL_MS });
     res.setHeader("Cache-Control", "public, max-age=600");
     return res.status(404).send('No image found');
   } catch (error) {
@@ -2184,8 +2243,8 @@ async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
             }
           }
           if (imageUrl) {
-            // Balance sharpness & mobile bandwidth (624px vs 800px)
-            imageUrl = imageUrl.replace('/standard/240/', '/standard/624/');
+            // Optimize external news images for fast mobile delivery
+            imageUrl = optimizeExternalImageUrl(imageUrl);
           }
           const pubTime = item.pubDate ? new Date(item.pubDate) : null;
           const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
@@ -2229,6 +2288,23 @@ async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
 
     if (finalItems.length > 0) {
       newsCache.set(category, { items: finalItems, fetchedAt: Date.now() });
+      // Non-blocking warmup of og:image URLs for first 6 image-less cards
+      const missingLinks = finalItems
+        .slice(0, 14)
+        .filter((it) => !it.image && it.link)
+        .slice(0, 6)
+        .map((it) => it.link);
+      if (missingLinks.length > 0) {
+        Promise.allSettled(
+          missingLinks.map(async (link) => {
+            const resolved = await resolveOgImageForUrl(link);
+            if (resolved) {
+              const target = finalItems.find((it) => it.link === link);
+              if (target) target.image = resolved;
+            }
+          })
+        ).catch(() => {});
+      }
     }
 
     return finalItems;
@@ -2378,6 +2454,10 @@ function resolveListenPort(): number {
 const PORT = resolveListenPort();
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Server is listening on http://0.0.0.0:${PORT}...`);
-  // Non-blocking warmup of Top Stories cache so first visitor gets instant response
+  // Non-blocking warmup of top categories so visitors get instant cached responses
   fetchCategoryNewsFromFeeds("Top Stories").catch(() => {});
+  setTimeout(() => {
+    fetchCategoryNewsFromFeeds("Ghana").catch(() => {});
+    fetchCategoryNewsFromFeeds("World").catch(() => {});
+  }, 1500);
 });

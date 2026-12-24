@@ -1,8 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { BellRing, BellOff, X, Filter, Settings, Check } from 'lucide-react';
-import axios from 'axios';
-import { messaging } from '../lib/firebase';
-import { getToken, onMessage } from 'firebase/messaging';
 
 interface NewsItem {
   id: number;
@@ -42,7 +39,12 @@ export default function PushNotification() {
     
     const savedInterests = localStorage.getItem('notification_interests');
     if (savedInterests) {
-      setSelectedInterests(JSON.parse(savedInterests));
+      try {
+        const parsed = JSON.parse(savedInterests);
+        setSelectedInterests(Array.isArray(parsed) ? parsed : CATEGORIES);
+      } catch {
+        setSelectedInterests(CATEGORIES);
+      }
     } else {
       setSelectedInterests(CATEGORIES); // Default all
     }
@@ -58,33 +60,38 @@ export default function PushNotification() {
 
   const setupFCM = async () => {
     try {
+      const [{ messaging }, { getToken, onMessage }] = await Promise.all([
+        import('../lib/firebase'),
+        import('firebase/messaging'),
+      ]);
       const msg = await messaging();
       if (!msg) return;
 
       // Need a VAPID key to get a token. If we don't have one, this might fail, 
       // but we try so we use the FCM logic if available.
-      // In production, we should pass: { vapidKey: 'YOUR_PUBLIC_VAPID_KEY_HERE' }
       try {
         const token = await getToken(msg);
         if (token) {
           setFcmToken(token);
-          console.log("FCM Token registered:", token);
         }
       } catch (e) {
-        console.warn("FCM getToken failed (no vapid key or permissions), falling back to polling.", e);
+        console.warn("FCM getToken unavailable, falling back to polling.", e);
       }
 
       onMessage(msg, (payload) => {
-        console.log('FCM Foreground Message:', payload);
-        if (payload.notification) {
-           new Notification(payload.notification.title || 'New Story', {
-             body: payload.notification.body,
-             icon: '/logo-sm.png'
-           });
+        if (payload.notification && 'Notification' in window && Notification.permission === 'granted') {
+          try {
+            new Notification(payload.notification.title || 'New Story', {
+              body: payload.notification.body,
+              icon: '/logo-sm.png'
+            });
+          } catch {
+            // Mobile browsers disallow direct Notification constructor without SW
+          }
         }
       });
     } catch (e) {
-      console.error("FCM Setup Error:", e);
+      console.warn("FCM Setup skipped:", e);
     }
   };
 
@@ -118,14 +125,14 @@ export default function PushNotification() {
 
     const fetchNews = async () => {
       try {
-        const res = await axios.get('/api/news');
-        if (res.data && res.data.length > 0) {
-          setNewsList(res.data);
+        const res = await fetch('/api/news');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data) && data.length > 0) {
+          setNewsList(data);
         }
-      } catch (e: any) {
-        if (e.message !== 'Network Error' && e.code !== 'ERR_NETWORK') {
-          console.error("Error fetching news for notifications", e);
-        }
+      } catch {
+        // Ignore transient offline errors during background notification polling
       }
     };
 
@@ -148,14 +155,18 @@ export default function PushNotification() {
     if (!matchesInterests(item)) return; // Filter by personalized interests
 
     if ('Notification' in window && Notification.permission === 'granted') {
-      const notification = new Notification('GNS: ' + item.source, {
-        body: item.title,
-        image: item.image,
-        tag: `news-${item.id}`, 
-      });
-      notification.onclick = () => {
-        window.open(item.link || '#', '_blank');
-      };
+      try {
+        const notification = new Notification('GNS: ' + item.source, {
+          body: item.title,
+          image: item.image,
+          tag: `news-${item.id}`,
+        });
+        notification.onclick = () => {
+          window.open(item.link || '#', '_blank');
+        };
+      } catch {
+        // Mobile Chrome requires ServiceWorkerRegistration.showNotification
+      }
     }
   }, [enabled, matchesInterests]);
 
