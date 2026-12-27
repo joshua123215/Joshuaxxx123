@@ -23,6 +23,7 @@ import {
   Sliders,
   ArrowRight,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 
 import { User } from 'firebase/auth';
@@ -45,7 +46,9 @@ export type ContentCategory =
   | 'News'
   | 'Lifestyle';
 
-export type SocialPlatform = 'TikTok' | 'Instagram Reels' | 'YouTube Shorts';
+export type SocialPlatform = 'TikTok' | 'Instagram Reels' | 'YouTube Shorts' | 'YouTube';
+
+export type VideoAspectRatio = '9:16' | '16:9' | '1:1';
 
 export type JobStage =
   | 'QUEUED'
@@ -72,8 +75,11 @@ export interface AutomationJob {
   userEmail: string;
   category: ContentCategory;
   platform: SocialPlatform;
+  aspectRatio?: VideoAspectRatio;
   targetDurationSec: number;
   customTopic?: string;
+  userPrompt?: string;
+  isPromptMode?: boolean;
   videoStyle?: VideoStyle;
   videoTone?: VideoTone;
   isAutoMode: boolean;
@@ -205,10 +211,52 @@ const JOB_PIPELINE_STAGES: JobStage[] = [
   'COMPLETED',
 ];
 
+const PROMPT_STARTERS: { label: string; prompt: string; aspect: VideoAspectRatio }[] = [
+  {
+    label: 'Accra Tech Story',
+    prompt: 'Tell the inspiring story of a young software developer in Accra who builds a mobile app that helps local market sellers double their daily sales.',
+    aspect: '9:16',
+  },
+  {
+    label: 'Deep Ocean Facts',
+    prompt: 'Create a fascinating top 5 facts video about mysterious glowing creatures living in the deepest parts of the ocean.',
+    aspect: '9:16',
+  },
+  {
+    label: 'Mini Documentary',
+    prompt: 'Make a dramatic short documentary explaining how the World Cup became the most watched sporting event on Earth.',
+    aspect: '16:9',
+  },
+  {
+    label: 'Product Ad',
+    prompt: 'Write an upbeat, catchy promotional video ad for a spicy Ghanaian jollof rice restaurant opening this weekend.',
+    aspect: '9:16',
+  },
+  {
+    label: 'Simple Explainer',
+    prompt: 'Explain how artificial intelligence learns from data in simple everyday words anyone can understand in 45 seconds.',
+    aspect: '16:9',
+  },
+  {
+    label: 'Calm Reflection',
+    prompt: 'Create a peaceful morning encouragement and gratitude video to help viewers start a stressful week with calm focus.',
+    aspect: '1:1',
+  },
+];
+
 export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutomationProps) {
-  const [activeTab, setActiveTab] = useState<'create' | 'automode' | 'admin_voice'>('create');
+  const [activeTab, setActiveTab] = useState<'prompt' | 'create' | 'automode' | 'admin_voice'>('prompt');
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'completed' | 'scheduled' | 'failed'>('all');
   const [defaultVoiceName, setDefaultVoiceName] = useState<string>('Adam');
+
+  // Create by Prompt Form State
+  const [promptText, setPromptText] = useState<string>('');
+  const [promptAspect, setPromptAspect] = useState<VideoAspectRatio>('9:16');
+  const [promptPlatform, setPromptPlatform] = useState<SocialPlatform>('TikTok');
+  const [promptDuration, setPromptDuration] = useState<number>(30);
+  const [promptStyle, setPromptStyle] = useState<'auto_mix' | VideoStyle>('auto_mix');
+  const [promptTone, setPromptTone] = useState<VideoTone>('storyteller');
+  const [promptCount, setPromptCount] = useState<number>(1);
 
   // Creation Form State
   const [selectedCategory, setSelectedCategory] = useState<ContentCategory>('Motivation');
@@ -331,6 +379,58 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
     };
   }, [jobs, effectiveUserId, fetchDashboard]);
+
+  const handleCreateFromPrompt = async () => {
+    if (!user) {
+      onOpenAuth();
+      return;
+    }
+    const cleanPrompt = promptText.trim();
+    if (cleanPrompt.length < 10) {
+      setFeedbackBanner({
+        type: 'error',
+        text: 'Please describe your video in at least 10 characters so the AI can build the script and scenes.',
+      });
+      return;
+    }
+    if (isSubmittingJob) return;
+
+    setFeedbackBanner(null);
+    setIsSubmittingJob(true);
+
+    try {
+      const headers = await getAuthHeaders();
+      const res = await axios.post(
+        '/api/automation/generate-from-prompt',
+        {
+          prompt: cleanPrompt,
+          aspectRatio: promptAspect,
+          platform: promptPlatform,
+          durationSec: promptDuration,
+          videoCount: promptCount,
+          videoStyle: promptStyle === 'auto_mix' ? undefined : promptStyle,
+          videoTone: promptTone,
+        },
+        { headers }
+      );
+
+      if (res.data?.success) {
+        setPromptText('');
+        setFeedbackBanner({
+          type: 'success',
+          text: `Queued ${res.data.jobs?.length || 1} custom prompt video(s) in ${promptAspect} format. Watch the live pipeline below!`,
+        });
+        await fetchDashboard(true);
+      }
+    } catch (err: any) {
+      const msg =
+        err?.response?.data?.error ||
+        'Unable to create your prompt video right now. Please try again.';
+      setFeedbackBanner({ type: 'error', text: msg });
+    } finally {
+      setIsSubmittingJob(false);
+    }
+  };
 
   const handleCreateMyVideo = async () => {
     if (!user) {
@@ -588,9 +688,10 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
       .slice(0, 40);
+    const aspectTag = (job.aspectRatio || '9:16').replace(':', 'x');
     const link = document.createElement('a');
     link.href = job.videoUrl;
-    link.download = `${cleanTitle}_9x16.mp4`;
+    link.download = `${cleanTitle}_${aspectTag}.mp4`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -630,12 +731,23 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
             AI Content Automation
           </h1>
           <p className="text-sm sm:text-base text-gray-400 max-w-2xl">
-            Automatically generate viral ideas, scroll-stopping hooks, AI voiceovers, synchronized captions, royalty-free music, and rendered 9:16 vertical videos for TikTok, Reels &amp; YouTube Shorts.
+            Type any prompt to create custom videos with AI scriptwriting, topic-matched visuals, voiceover, synchronized captions &amp; music in 9:16, 16:9, or 1:1 — up to 100 videos per day.
           </p>
         </div>
 
         {/* Primary Mode Navigation */}
-        <div className="flex items-center gap-1.5 p-1.5 bg-[#141821] border border-white/10 rounded-xl self-start lg:self-auto">
+        <div className="flex flex-wrap items-center gap-1.5 p-1.5 bg-[#141821] border border-white/10 rounded-xl self-start lg:self-auto">
+          <button
+            onClick={() => setActiveTab('prompt')}
+            className={`px-4 py-2 text-xs sm:text-sm font-bold rounded-lg transition-all flex items-center gap-2 ${
+              activeTab === 'prompt'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-gray-400 hover:text-white'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Create by Prompt</span>
+          </button>
           <button
             onClick={() => setActiveTab('create')}
             className={`px-4 py-2 text-xs sm:text-sm font-bold rounded-lg transition-all flex items-center gap-2 ${
@@ -645,7 +757,7 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
             }`}
           >
             <Video className="w-4 h-4" />
-            <span>Create My Video</span>
+            <span>Categories</span>
           </button>
           <button
             onClick={() => setActiveTab('automode')}
@@ -778,6 +890,292 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
           </p>
         </div>
       </div>
+
+      {/* TAB 0: CREATE ANY VIDEO BY PROMPT */}
+      {activeTab === 'prompt' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <div className="lg:col-span-7 bg-[#12161f] border border-white/10 rounded-2xl p-6 space-y-6">
+            <div className="flex items-center justify-between border-b border-white/10 pb-4">
+              <div>
+                <h2 className="text-xl font-bold text-white flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-blue-400" />
+                  <span>Create Any Video by Prompt</span>
+                </h2>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  Describe any story, explainer, ad, documentary, fact list, or idea—AI writes the script, matches scene visuals, adds voiceover, captions &amp; music automatically.
+                </p>
+              </div>
+              <span className="text-xs text-gray-400 font-mono flex-shrink-0">{promptAspect} HD MP4</span>
+            </div>
+
+            {/* Prompt Input */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-bold uppercase tracking-wider text-gray-300">
+                  1. Describe Your Video
+                </label>
+                <span className="text-[11px] font-mono text-gray-500">
+                  {promptText.length} / 1500
+                </span>
+              </div>
+              <textarea
+                rows={4}
+                value={promptText}
+                onChange={(e) => setPromptText(e.target.value)}
+                maxLength={1500}
+                placeholder="Example: Tell the inspiring story of a young engineer in Accra who builds solar-powered lights for her neighborhood..."
+                className="w-full px-4 py-3 bg-[#0b0e14] border border-white/10 rounded-xl text-sm text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 leading-relaxed resize-y"
+              />
+              <div className="flex flex-wrap gap-2 pt-1">
+                {PROMPT_STARTERS.map((starter) => (
+                  <button
+                    key={starter.label}
+                    type="button"
+                    onClick={() => {
+                      setPromptText(starter.prompt);
+                      setPromptAspect(starter.aspect);
+                      setPromptPlatform(starter.aspect === '16:9' ? 'YouTube' : 'TikTok');
+                    }}
+                    className="px-3 py-1.5 bg-[#0b0e14] hover:bg-blue-600/15 border border-white/10 hover:border-blue-500/40 rounded-lg text-xs text-gray-300 hover:text-white transition-colors"
+                  >
+                    {starter.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Aspect Ratio & Duration */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  2. Video Format
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: '9:16', label: '9:16', hint: 'Vertical' },
+                      { id: '16:9', label: '16:9', hint: 'Wide' },
+                      { id: '1:1', label: '1:1', hint: 'Square' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setPromptAspect(opt.id);
+                        if (opt.id === '16:9') setPromptPlatform('YouTube');
+                        else if (promptPlatform === 'YouTube') setPromptPlatform('TikTok');
+                      }}
+                      className={`py-2 px-2 rounded-xl border text-center transition-all ${
+                        promptAspect === opt.id
+                          ? 'bg-blue-600 text-white border-blue-500'
+                          : 'bg-[#0b0e14] border-white/10 text-gray-300 hover:border-white/25'
+                      }`}
+                    >
+                      <div className="text-sm font-bold">{opt.label}</div>
+                      <div className="text-[10px] opacity-80">{opt.hint}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  3. Video Length
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[30, 45, 60].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => setPromptDuration(sec)}
+                      className={`py-3 px-2 rounded-xl border text-sm font-bold transition-all ${
+                        promptDuration === sec
+                          ? 'bg-blue-600 text-white border-blue-500'
+                          : 'bg-[#0b0e14] border-white/10 text-gray-300 hover:border-white/25'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Style, Tone, Platform & Batch */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  4. Visual Style
+                </label>
+                <select
+                  value={promptStyle}
+                  onChange={(e) => setPromptStyle(e.target.value as 'auto_mix' | VideoStyle)}
+                  className="w-full px-3.5 py-2.5 bg-[#0b0e14] border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-blue-500"
+                >
+                  {VIDEO_STYLE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label} — {opt.hint}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  5. Narration Tone
+                </label>
+                <select
+                  value={promptTone}
+                  onChange={(e) => setPromptTone(e.target.value as VideoTone)}
+                  className="w-full px-3.5 py-2.5 bg-[#0b0e14] border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-blue-500"
+                >
+                  {VIDEO_TONE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  6. Target Platform
+                </label>
+                <select
+                  value={promptPlatform}
+                  onChange={(e) => setPromptPlatform(e.target.value as SocialPlatform)}
+                  className="w-full px-3.5 py-2.5 bg-[#0b0e14] border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-blue-500"
+                >
+                  <option value="TikTok">TikTok</option>
+                  <option value="Instagram Reels">Instagram Reels</option>
+                  <option value="YouTube Shorts">YouTube Shorts</option>
+                  <option value="YouTube">YouTube (Widescreen)</option>
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-300">
+                  7. Variations to Create
+                </label>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {[1, 2, 3, 4, 5].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setPromptCount(cnt)}
+                      className={`py-2.5 px-2 rounded-xl border text-xs sm:text-sm font-bold transition-all ${
+                        promptCount === cnt
+                          ? 'bg-blue-600 text-white border-blue-500'
+                          : 'bg-[#0b0e14] border-white/10 text-gray-300 hover:border-white/25'
+                      }`}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 space-y-3">
+              <button
+                type="button"
+                onClick={handleCreateFromPrompt}
+                disabled={isSubmittingJob}
+                className="w-full py-4 px-6 bg-blue-600 hover:bg-blue-500 disabled:bg-blue-800/50 text-white font-black text-base rounded-xl transition-all shadow-lg shadow-blue-600/25 flex items-center justify-center gap-3 cursor-pointer"
+              >
+                {isSubmittingJob ? (
+                  <>
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <span>Generating From Your Prompt...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-5 h-5" />
+                    <span>Generate Video From Prompt</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+              <div className="flex items-center justify-between text-xs text-gray-400 px-1">
+                <span>
+                  Uses {promptCount} post(s) · {videosRemaining} of {dailyLimit} remaining today
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('create')}
+                  className="text-blue-400 hover:text-blue-300 font-semibold"
+                >
+                  Use Quick Categories instead
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 bg-[#12161f] border border-white/10 rounded-2xl p-6 flex flex-col justify-between space-y-6">
+            <div className="space-y-4">
+              <div className="border-b border-white/10 pb-4">
+                <h3 className="text-lg font-bold text-white">Live Prompt Pipeline</h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  Every prompt produces a complete voiced MP4 video with matched visuals, captions &amp; music.
+                </p>
+              </div>
+              {activeRunningJobs.length > 0 ? (
+                <div className="space-y-3">
+                  {activeRunningJobs.map((job) => (
+                    <div
+                      key={job.id}
+                      className="p-4 bg-[#0b0e14] border border-blue-500/40 rounded-xl space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-blue-400 flex items-center gap-2">
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>{job.status}</span>
+                        </span>
+                        <span className="text-xs font-mono text-white">{job.progress}%</span>
+                      </div>
+                      <div className="w-full h-2 bg-gray-800 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-blue-500 transition-all duration-500"
+                          style={{ width: `${Math.max(8, job.progress)}%` }}
+                        />
+                      </div>
+                      <div className="text-xs text-gray-400 truncate">
+                        {job.userPrompt || job.customTopic || job.category} · {job.aspectRatio || '9:16'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="p-4 bg-[#0b0e14] border border-white/10 rounded-xl text-xs text-gray-400">
+                  Write any idea on the left (or tap a starter prompt) and click{' '}
+                  <strong className="text-white">Generate Video From Prompt</strong>.
+                </div>
+              )}
+
+              <div className="space-y-2 pt-2">
+                <div className="text-xs font-bold uppercase tracking-wider text-gray-400">
+                  What Happens Automatically
+                </div>
+                <ul className="space-y-2 text-xs text-gray-300">
+                  <li className="p-2.5 rounded-lg bg-[#0b0e14] border border-white/5">
+                    <strong className="text-white">1. AI Story &amp; Scenes:</strong> Turns your prompt into a hook, narration &amp; multi-scene script.
+                  </li>
+                  <li className="p-2.5 rounded-lg bg-[#0b0e14] border border-white/5">
+                    <strong className="text-white">2. Prompt-Matched Visuals:</strong> Finds relevant royalty-free imagery &amp; renders styled scene cards in {promptAspect}.
+                  </li>
+                  <li className="p-2.5 rounded-lg bg-[#0b0e14] border border-white/5">
+                    <strong className="text-white">3. Voiceover + Music:</strong> Adds natural narration ({defaultVoiceName}) with auto-matched ducked music.
+                  </li>
+                  <li className="p-2.5 rounded-lg bg-[#0b0e14] border border-white/5">
+                    <strong className="text-white">4. Captions &amp; MP4 Export:</strong> Burns bold word-by-word captions ready to preview and download.
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* TAB 1: CREATE MY VIDEO WORKSPACE */}
       {activeTab === 'create' && (
@@ -1390,6 +1788,18 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
                         <span>{job.platform}</span>
                         <span aria-hidden="true">·</span>
                         <span>{job.targetDurationSec}s</span>
+                        {job.aspectRatio && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono text-gray-300">{job.aspectRatio}</span>
+                          </>
+                        )}
+                        {job.isPromptMode && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-amber-300">Prompt</span>
+                          </>
+                        )}
                         {job.videoStyle && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -1513,7 +1923,7 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
       {previewJob && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-[#12161f] border border-white/15 rounded-2xl max-w-4xl w-full overflow-hidden shadow-2xl grid grid-cols-1 md:grid-cols-12 max-h-[92vh]">
-            {/* Left: 9:16 Vertical Video Player (5 cols) */}
+            {/* Left: Video Player (adapts to 9:16, 16:9, or 1:1) */}
             <div className="md:col-span-5 bg-black flex flex-col items-center justify-center p-4 relative">
               {previewJob.videoUrl ? (
                 <video
@@ -1521,15 +1931,29 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
                   controls
                   autoPlay
                   playsInline
-                  className="w-full max-w-[270px] aspect-[9/16] rounded-xl border border-white/15 bg-[#07090e] object-contain shadow-lg"
+                  className={`w-full rounded-xl border border-white/15 bg-[#07090e] object-contain shadow-lg ${
+                    previewJob.aspectRatio === '16:9'
+                      ? 'aspect-video max-w-full'
+                      : previewJob.aspectRatio === '1:1'
+                        ? 'aspect-square max-w-[340px]'
+                        : 'aspect-[9/16] max-w-[270px]'
+                  }`}
                 />
               ) : (
-                <div className="w-full max-w-[270px] aspect-[9/16] rounded-xl border border-white/10 flex items-center justify-center text-xs text-gray-500">
+                <div
+                  className={`w-full rounded-xl border border-white/10 flex items-center justify-center text-xs text-gray-500 ${
+                    previewJob.aspectRatio === '16:9'
+                      ? 'aspect-video max-w-full'
+                      : previewJob.aspectRatio === '1:1'
+                        ? 'aspect-square max-w-[340px]'
+                        : 'aspect-[9/16] max-w-[270px]'
+                  }`}
+                >
                   Video file unavailable
                 </div>
               )}
-              <div className="mt-3 text-[11px] text-gray-400 font-mono">
-                9:16 Vertical MP4 · {previewJob.targetDurationSec}s · Voiceover + Captions + Music
+              <div className="mt-3 text-[11px] text-gray-400 font-mono text-center">
+                {previewJob.aspectRatio || '9:16'} MP4 · {previewJob.targetDurationSec}s · Voiceover + Captions + Music
               </div>
             </div>
 

@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
@@ -156,7 +156,9 @@ export type ContentCategory =
   | "News"
   | "Lifestyle";
 
-export type SocialPlatform = "TikTok" | "Instagram Reels" | "YouTube Shorts";
+export type SocialPlatform = "TikTok" | "Instagram Reels" | "YouTube Shorts" | "YouTube";
+
+export type VideoAspectRatio = "9:16" | "16:9" | "1:1";
 
 export type JobStage =
   | "QUEUED"
@@ -174,6 +176,7 @@ export interface VideoScene {
   narration: string;
   visualHeadline: string;
   visualSubtext: string;
+  visualKeywords?: string;
   accentColor: string;
 }
 
@@ -183,8 +186,11 @@ export interface AutomationJob {
   userEmail: string;
   category: ContentCategory;
   platform: SocialPlatform;
+  aspectRatio?: VideoAspectRatio;
   targetDurationSec: number; // 30 - 60
   customTopic?: string;
+  userPrompt?: string;
+  isPromptMode?: boolean;
   videoStyle?: VideoStyle;
   videoTone?: VideoTone;
   variationSeed?: number;
@@ -735,6 +741,7 @@ interface GeneratedScriptResult {
   scenes: VideoScene[];
   voiceName: string;
   musicTrackName: string;
+  suggestedCategory?: ContentCategory;
 }
 
 interface AIProviderAdapter {
@@ -744,7 +751,13 @@ interface AIProviderAdapter {
     platform: SocialPlatform,
     durationSec: number,
     customTopic?: string,
-    options?: { style?: VideoStyle; tone?: VideoTone; variationSeed?: number }
+    options?: {
+      style?: VideoStyle;
+      tone?: VideoTone;
+      variationSeed?: number;
+      isPromptMode?: boolean;
+      aspectRatio?: VideoAspectRatio;
+    }
   ): Promise<GeneratedScriptResult>;
   generateVoiceoverWav(
     scriptText: string,
@@ -999,12 +1012,19 @@ class GeminiAIProvider implements AIProviderAdapter {
     platform: SocialPlatform,
     durationSec: number,
     customTopic?: string,
-    options?: { style?: VideoStyle; tone?: VideoTone; variationSeed?: number }
+    options?: {
+      style?: VideoStyle;
+      tone?: VideoTone;
+      variationSeed?: number;
+      isPromptMode?: boolean;
+      aspectRatio?: VideoAspectRatio;
+    }
   ): Promise<GeneratedScriptResult> {
-    const theme = CATEGORY_THEMES[category] || CATEGORY_THEMES.Motivation;
     const videoStyle: VideoStyle = options?.style && VIDEO_STYLE_PALETTES[options.style] ? options.style : "cinematic_color";
     const stylePalette = VIDEO_STYLE_PALETTES[videoStyle];
     const videoTone: VideoTone = options?.tone || "bold";
+    const isPromptMode = Boolean(options?.isPromptMode);
+    const aspectRatio: VideoAspectRatio = options?.aspectRatio || "9:16";
     const variationSeed = typeof options?.variationSeed === "number" ? options.variationSeed : Math.floor(Math.random() * 10000);
     const sceneCount = durationSec >= 45 ? 6 : 5;
     const perSceneSec = Math.round(durationSec / sceneCount);
@@ -1012,54 +1032,65 @@ class GeminiAIProvider implements AIProviderAdapter {
     const ai = this.getClient();
     if (ai) {
       try {
-        const topicClause = customTopic
-          ? `Focus specifically on this topic/angle: "${customTopic}".`
-          : `Pick a fresh, unique, high-retention, viral-ready topic for ${category} (variation #${variationSeed}).`;
+        const cleanPrompt = (customTopic || "").trim();
+        const topicClause = isPromptMode && cleanPrompt
+          ? `Create the video strictly around this user prompt (it can be any subject, story, tutorial, ad, documentary, explainer, prayer, comedy, review, or creative idea):\n"""${cleanPrompt}"""\nAlso choose the best matching "suggestedCategory" from: Motivation, Football, Entertainment, Business, Technology, News, Lifestyle.`
+          : cleanPrompt
+            ? `Focus specifically on this topic/angle: "${cleanPrompt}".`
+            : `Pick a fresh, unique, high-retention, viral-ready topic for ${category} (variation #${variationSeed}).`;
 
-        const geminiCall = ai.models.generateContent({
-          model: "gemini-3.8-flash",
-          contents: `You are an elite short-form vertical video producer for ${platform}.
-Create a completely unique, high-retention ${durationSec}-second vertical 9:16 video package in the "${category}" category.
+        const promptText = `You are an elite video producer for ${platform} (${aspectRatio} format).
+Create a completely unique, high-retention ${durationSec}-second video package.
+${isPromptMode ? "Mode: Custom User Prompt (adapt style, pacing, and story freely to fulfill the prompt)." : `Category: "${category}".`}
 Visual style: ${stylePalette.label}. Voice tone: ${videoTone}.
 ${topicClause}
 
 Requirements:
-1. "idea": A strong 1-sentence content concept.
-2. "hook": A powerful, scroll-stopping opening hook for the first 2-3 seconds (max 15 words).
+1. "idea": A strong 1-sentence concept summarizing the video.
+2. "hook": A powerful opening hook for the first 2-3 seconds (max 15 words).
 3. "title": A catchy, high-CTR title optimized for ${platform} (max 70 chars).
 4. "description": An engaging social caption/description with a call-to-action (2-3 sentences).
-5. "hashtags": Array of 6 to 8 relevant trending hashtags (without the # symbol).
-6. "scenes": Exactly ${sceneCount} sequential scenes totaling ${durationSec} seconds.
-   - Scene 1 MUST start with the powerful hook.
+5. "hashtags": Array of 6 to 8 relevant hashtags (without #).
+6. "suggestedCategory": One of Motivation, Football, Entertainment, Business, Technology, News, Lifestyle.
+7. "scenes": Exactly ${sceneCount} sequential scenes totaling ${durationSec} seconds.
+   - Scene 1 MUST open with the hook.
    - Each scene needs:
-     - "narration": Spoken voiceover sentences for that scene (natural, punchy, 12-22 words per scene).
-     - "visualHeadline": Short bold 2-5 word on-screen visual headline in UPPERCASE.
-     - "visualSubtext": Supporting 5-9 word key takeaway shown on the visual card.
+     - "narration": Natural, punchy spoken voiceover sentences (12-22 words per scene).
+     - "visualHeadline": Short bold 2-5 word on-screen headline in UPPERCASE.
+     - "visualSubtext": Supporting 5-9 word visual subtitle.
+     - "visualKeywords": 2-3 concrete English nouns describing a real photograph to search for this scene (e.g., "accra skyline sunset", "soccer stadium crowd", "deep ocean jellyfish").`;
 
-Return valid JSON matching the schema.`,
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
+        const geminiCall = ai.interactions.create({
+          model: "gemini-helium",
+          input: promptText,
+          generation_config: { thinking_level: "low" },
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
               properties: {
-                idea: { type: Type.STRING },
-                hook: { type: Type.STRING },
-                title: { type: Type.STRING },
-                description: { type: Type.STRING },
+                idea: { type: "string" },
+                hook: { type: "string" },
+                title: { type: "string" },
+                description: { type: "string" },
+                suggestedCategory: { type: "string" },
                 hashtags: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
+                  type: "array",
+                  items: { type: "string" },
                 },
                 scenes: {
-                  type: Type.ARRAY,
+                  type: "array",
                   items: {
-                    type: Type.OBJECT,
+                    type: "object",
                     properties: {
-                      narration: { type: Type.STRING },
-                      visualHeadline: { type: Type.STRING },
-                      visualSubtext: { type: Type.STRING },
+                      narration: { type: "string" },
+                      visualHeadline: { type: "string" },
+                      visualSubtext: { type: "string" },
+                      visualKeywords: { type: "string" },
                     },
-                    required: ["narration", "visualHeadline", "visualSubtext"],
+                    required: ["narration", "visualHeadline", "visualSubtext", "visualKeywords"],
                   },
                 },
               },
@@ -1069,43 +1100,59 @@ Return valid JSON matching the schema.`,
         });
 
         const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Gemini script timeout")), 12000)
+          setTimeout(() => reject(new Error("Gemini script timeout")), 15000)
         );
         const response = await Promise.race([geminiCall, timeoutPromise]);
+        const outputText = response.output_text?.trim();
 
-        if (response.text) {
-          const parsed = JSON.parse(response.text);
+        if (outputText) {
+          const parsed = JSON.parse(outputText);
           const rawScenes = Array.isArray(parsed.scenes) && parsed.scenes.length > 0 ? parsed.scenes : [];
+          const validCats: ContentCategory[] = [
+            "Motivation",
+            "Football",
+            "Entertainment",
+            "Business",
+            "Technology",
+            "News",
+            "Lifestyle",
+          ];
+          const detectedCat: ContentCategory = validCats.includes(parsed.suggestedCategory)
+            ? parsed.suggestedCategory
+            : category;
+
           const normalizedScenes: VideoScene[] = rawScenes.slice(0, sceneCount).map((s: any, idx: number) => ({
             sceneNumber: idx + 1,
             durationSec: perSceneSec,
             narration: String(s.narration || "").trim(),
-            visualHeadline: String(s.visualHeadline || `${category.toUpperCase()} #${idx + 1}`).trim(),
-            visualSubtext: String(s.visualSubtext || "").trim(),
+            visualHeadline: String(s.visualHeadline || `${detectedCat.toUpperCase()} #${idx + 1}`).trim().slice(0, 42),
+            visualSubtext: String(s.visualSubtext || "").trim().slice(0, 80),
+            visualKeywords: String(s.visualKeywords || cleanPrompt.slice(0, 40) || detectedCat).trim().slice(0, 60),
             accentColor: stylePalette.colors[idx % stylePalette.colors.length],
           }));
 
           if (normalizedScenes.length > 0) {
             const fullScript = normalizedScenes.map((s) => s.narration).join(" ");
-            const cleanHashtags = (parsed.hashtags || [category.toLowerCase(), "shorts", "viral", "fyp"])
+            const cleanHashtags = (parsed.hashtags || [detectedCat.toLowerCase(), "shorts", "viral", "fyp"])
               .map((h: string) => String(h).replace(/^#+/, "").trim())
               .filter(Boolean);
 
             const musicProfile = resolveMusicProfileForTerm(
-              category,
-              customTopic || parsed.title || parsed.idea
+              detectedCat,
+              cleanPrompt || parsed.title || parsed.idea
             );
 
             return {
-              idea: parsed.idea || `High-retention ${category} breakdown for ${platform}`,
+              idea: parsed.idea || `Custom video for ${platform}`,
               hook: parsed.hook || normalizedScenes[0].narration,
               script: fullScript,
-              title: parsed.title || `${category}: What Nobody Tells You`,
-              description: parsed.description || `Watch till the end for the key takeaway! Follow GlobalNews for daily ${category.toLowerCase()} insights.`,
+              title: parsed.title || (cleanPrompt ? cleanPrompt.slice(0, 68) : `${detectedCat}: Watch This`),
+              description: parsed.description || `Watch till the end! Created on GlobalNews AI Video Studio.`,
               hashtags: cleanHashtags,
               scenes: normalizedScenes,
               voiceName: `${adminVoiceSettings.defaultVoiceName || "Adam"} (ElevenLabs)`,
               musicTrackName: musicProfile.trackTitle,
+              suggestedCategory: detectedCat,
             };
           }
         }
@@ -1114,11 +1161,12 @@ Return valid JSON matching the schema.`,
       }
     }
 
-    // Resilient Multi-Variant Fallback Content Generator (creates diverse videos even offline)
+    // Resilient Multi-Variant Fallback Content Generator (adapts to custom prompts even offline)
     return this.buildFallbackPlan(category, platform, durationSec, customTopic, {
       style: videoStyle,
       tone: videoTone,
       variationSeed,
+      isPromptMode,
     });
   }
 
@@ -1127,7 +1175,7 @@ Return valid JSON matching the schema.`,
     platform: SocialPlatform,
     durationSec: number,
     customTopic?: string,
-    options?: { style?: VideoStyle; tone?: VideoTone; variationSeed?: number }
+    options?: { style?: VideoStyle; tone?: VideoTone; variationSeed?: number; isPromptMode?: boolean }
   ): GeneratedScriptResult {
     const theme = CATEGORY_THEMES[category] || CATEGORY_THEMES.Motivation;
     const videoStyle: VideoStyle = options?.style && VIDEO_STYLE_PALETTES[options.style] ? options.style : "cinematic_color";
@@ -1143,7 +1191,56 @@ Return valid JSON matching the schema.`,
       storyteller: "The Untold Story",
       entertaining: "Wait Until The Ending",
     };
-    const topicLabel = customTopic ? customTopic.trim() : `${category} — ${toneAngles[videoTone]}`;
+
+    const cleanPrompt = (customTopic || "").trim();
+    if (options?.isPromptMode && cleanPrompt) {
+      const words = cleanPrompt.split(/\s+/).filter(Boolean);
+      const shortTitle = words.slice(0, 8).join(" ");
+      const keywordSeed = words
+        .filter((w) => w.length > 3 && !/^(with|that|this|from|into|about|create|make|video|tell|show|write|explain)$/i.test(w))
+        .slice(0, 4)
+        .join(" ") || cleanPrompt.slice(0, 30);
+      const sceneCount = durationSec >= 45 ? 6 : 5;
+      const perSceneSec = Math.round(durationSec / sceneCount);
+      const fallbackScenes: { headline: string; sub: string; text: string }[] = [
+        { headline: shortTitle.toUpperCase().slice(0, 28), sub: `${stylePalette.label} · ${toneAngles[videoTone]}`, text: `Stop and watch this closely. Here is the real story behind: ${cleanPrompt}.` },
+        { headline: "THE BIG PICTURE", sub: "Why this matters right now", text: `At its core, ${shortTitle.toLowerCase()} captures something most people overlook every single day.` },
+        { headline: "KEY BREAKDOWN", sub: "Step by step perspective", text: `Look deeper at how it unfolds, the turning points involved, and what sets it apart from everything else.` },
+        { headline: "WHAT CHANGES NEXT", sub: "The impact going forward", text: `When you understand this angle clearly, you see the outcome before anyone else even notices.` },
+        { headline: "TAKEAWAY", sub: "Remember this moment", text: `Keep ${shortTitle.toLowerCase()} in mind, share this video with someone who needs it, and follow for more!` },
+      ];
+      if (sceneCount === 6) {
+        fallbackScenes.splice(4, 0, {
+          headline: "CLOSER LOOK",
+          sub: "Details worth noticing",
+          text: `Small details make the biggest difference here, turning a simple idea into an unforgettable story.`,
+        });
+      }
+      const promptScenes: VideoScene[] = fallbackScenes.slice(0, sceneCount).map((tpl, idx) => ({
+        sceneNumber: idx + 1,
+        durationSec: perSceneSec,
+        narration: tpl.text,
+        visualHeadline: tpl.headline,
+        visualSubtext: tpl.sub,
+        visualKeywords: keywordSeed,
+        accentColor: stylePalette.colors[(idx + seed) % stylePalette.colors.length],
+      }));
+      const musicProfile = resolveMusicProfileForTerm(category, cleanPrompt);
+      return {
+        idea: `Custom prompt video: ${cleanPrompt.slice(0, 120)}`,
+        hook: promptScenes[0].narration,
+        script: promptScenes.map((s) => s.narration).join(" "),
+        title: shortTitle.length > 4 ? shortTitle : cleanPrompt.slice(0, 68),
+        description: `${cleanPrompt.slice(0, 180)} — Created on GlobalNews AI Video Studio for ${platform}.`,
+        hashtags: ["globalnews", "aivideo", "storytime", "viral", platform.toLowerCase().replace(/\s+/g, ""), "fyp"],
+        scenes: promptScenes,
+        voiceName: `${adminVoiceSettings.defaultVoiceName || "Adam"} (ElevenLabs)`,
+        musicTrackName: musicProfile.trackTitle,
+        suggestedCategory: category,
+      };
+    }
+
+    const topicLabel = cleanPrompt || `${category} — ${toneAngles[videoTone]}`;
 
     const sceneTemplates: Record<ContentCategory, { headline: string; sub: string; text: string }[]> = {
       Motivation: [
@@ -2099,56 +2196,163 @@ async function fetchCinematicBrollBase64(
   return null;
 }
 
+async function fetchPromptVisualBase64(
+  keywords: string,
+  noirMonochrome: boolean = false
+): Promise<string | null> {
+  const cleanKw = String(keywords || "")
+    .replace(/[^a-zA-Z0-9\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 50);
+  if (!cleanKw || cleanKw.length < 2) return null;
+
+  const hashKey = crypto.createHash("sha1").update(`${cleanKw.toLowerCase()}_${noirMonochrome ? "m" : "c"}`).digest("hex").slice(0, 14);
+  const cacheFile = path.join(BROLL_CACHE_DIR, `prompt_${hashKey}.jpg`);
+  if (fs.existsSync(cacheFile)) {
+    try {
+      const buf = fs.readFileSync(cacheFile);
+      if (buf.length > 5000) return buf.toString("base64");
+    } catch {}
+  }
+
+  try {
+    const searchUrl = new URL("https://commons.wikimedia.org/w/api.php");
+    searchUrl.searchParams.set("action", "query");
+    searchUrl.searchParams.set("format", "json");
+    searchUrl.searchParams.set("generator", "search");
+    searchUrl.searchParams.set("gsrnamespace", "6");
+    searchUrl.searchParams.set("gsrlimit", "6");
+    searchUrl.searchParams.set("gsrsearch", `${cleanKw} filetype:bitmap`);
+    searchUrl.searchParams.set("prop", "imageinfo");
+    searchUrl.searchParams.set("iiprop", "url|mime|size");
+    searchUrl.searchParams.set("iiurlwidth", "960");
+
+    const apiResp = await fetch(searchUrl.toString(), {
+      headers: { "User-Agent": "GlobalNewsStudio/1.0 (https://globalnews.site)" },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!apiResp.ok) return null;
+    const data = (await apiResp.json()) as any;
+    const pages = Object.values(data?.query?.pages || {}) as any[];
+    const candidate = pages.find((p) => {
+      const info = p?.imageinfo?.[0];
+      if (!info?.thumburl && !info?.url) return false;
+      const mime = String(info.mime || "").toLowerCase();
+      if (!mime.startsWith("image/jpeg") && !mime.startsWith("image/png")) return false;
+      const target = String(info.thumburl || info.url);
+      try {
+        const parsed = new URL(target);
+        return parsed.protocol === "https:" && parsed.hostname === "upload.wikimedia.org";
+      } catch {
+        return false;
+      }
+    });
+
+    if (!candidate) return null;
+    const imgUrl = new URL(candidate.imageinfo[0].thumburl || candidate.imageinfo[0].url);
+    if (imgUrl.protocol !== "https:" || imgUrl.hostname !== "upload.wikimedia.org") return null;
+
+    const imgResp = await fetch(imgUrl.toString(), {
+      headers: { "User-Agent": "GlobalNewsStudio/1.0 (https://globalnews.site)" },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!imgResp.ok) return null;
+    const rawBuf = Buffer.from(await imgResp.arrayBuffer());
+    if (rawBuf.length < 5000 || rawBuf.length > 4_000_000) return null;
+    try {
+      fs.writeFileSync(cacheFile, rawBuf);
+    } catch {}
+    return rawBuf.toString("base64");
+  } catch {
+    return null;
+  }
+}
+
+function getAspectDimensions(aspectRatio: VideoAspectRatio = "9:16"): { width: number; height: number } {
+  if (aspectRatio === "16:9") return { width: 1280, height: 720 };
+  if (aspectRatio === "1:1") return { width: 1080, height: 1080 };
+  return { width: 720, height: 1280 };
+}
+
 /**
- * Renders a full-bleed 9:16 High-Contrast Noir / Cinematic B-Roll Scene Frame:
- * - Uses real photographic B-roll when available (with wide / tight camera zoom variations)
- * - Falls back to a dramatic procedural Noir mountain/waterfall/road landscape if offline
- * - Applies deep cinema vignette & subtle film grain feel with ZERO dashboard card clutter
- * - Optionally renders inline Neon Green (#00FF38) + White karaoke captions if burned directly
+ * Renders a full-bleed scene frame in 9:16, 16:9, or 1:1 with photographic B-roll,
+ * style palette tinting, camera zoom cuts, and optional prompt scene title cards.
  */
 function createCinematicNoirSceneSvg(
   sceneIndex: number,
-  shotVariant: number, // 0 = wide shot, 1 = 1.15x tighter zoom/pan shot
+  shotVariant: number,
   brollBase64: string | null,
   activePhraseWords: string[] = [],
-  highlightedWordIdx: number = -1
+  highlightedWordIdx: number = -1,
+  options?: {
+    aspectRatio?: VideoAspectRatio;
+    accentColor?: string;
+    secondaryColor?: string;
+    isNoir?: boolean;
+    headline?: string;
+    subtext?: string;
+    showOverlayText?: boolean;
+  }
 ): string {
-  // Subtle camera pan/zoom crop geometry for dynamic shot cuts
-  const imgX = shotVariant === 0 ? -18 : -68;
-  const imgY = shotVariant === 0 ? -24 : -96;
-  const imgW = shotVariant === 0 ? 756 : 856;
-  const imgH = shotVariant === 0 ? 1328 : 1472;
+  const aspectRatio: VideoAspectRatio = options?.aspectRatio || "9:16";
+  const { width, height } = getAspectDimensions(aspectRatio);
+  const accent = options?.accentColor || "#3B82F6";
+  const secondary = options?.secondaryColor || "#0F172A";
+  const isNoir = Boolean(options?.isNoir);
 
-  // Procedural Noir Landscape fallback (if offline)
+  // Subtle camera pan/zoom crop geometry for dynamic shot cuts
+  const padX = shotVariant === 0 ? Math.round(width * 0.03) : Math.round(width * 0.09);
+  const padY = shotVariant === 0 ? Math.round(height * 0.03) : Math.round(height * 0.09);
+  const imgX = -padX;
+  const imgY = -padY;
+  const imgW = width + padX * 2;
+  const imgH = height + padY * 2;
+
   const seed = (sceneIndex * 7 + shotVariant * 3) % 4;
-  const proceduralNoirBackdrop = `
-    <linearGradient id="noirSky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#050507"/>
-      <stop offset="38%" stop-color="#1c1e24"/>
-      <stop offset="68%" stop-color="#0d0f13"/>
-      <stop offset="100%" stop-color="#030304"/>
+  const backdropTop = isNoir ? "#050507" : "#070B14";
+  const backdropMid = isNoir ? "#1c1e24" : secondary;
+  const proceduralBackdrop = `
+    <linearGradient id="sceneSky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${backdropTop}"/>
+      <stop offset="45%" stop-color="${backdropMid}" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#030508"/>
     </linearGradient>
-    <radialGradient id="moonGlow" cx="${seed % 2 === 0 ? "50%" : "38%"}" cy="28%" r="42%">
-      <stop offset="0%" stop-color="#e2e8f0" stop-opacity="0.32"/>
-      <stop offset="45%" stop-color="#94a3b8" stop-opacity="0.10"/>
+    <radialGradient id="sceneGlow" cx="${seed % 2 === 0 ? "50%" : "36%"}" cy="30%" r="48%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="${isNoir ? "0.24" : "0.38"}"/>
+      <stop offset="50%" stop-color="${accent}" stop-opacity="0.10"/>
       <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
     </radialGradient>
-    <rect width="720" height="1280" fill="url(#noirSky)"/>
-    <circle cx="${seed % 2 === 0 ? 360 : 280}" cy="350" r="320" fill="url(#moonGlow)"/>
-    <!-- Distant Noir Mountain Ridges -->
-    <polygon points="0,780 140,520 290,670 460,460 610,630 720,510 720,1280 0,1280" fill="#111318" opacity="0.85"/>
-    <polygon points="0,850 190,640 360,770 540,580 720,740 720,1280 0,1280" fill="#090a0d"/>
-    <!-- Winding Moody Perspective Road / Waterfall Mist -->
-    <polygon points="348,765 372,765 560,1280 160,1280" fill="#1e222b" opacity="0.45"/>
-    <line x1="360" y1="770" x2="360" y2="1280" stroke="#94a3b8" stroke-opacity="0.22" stroke-width="3" stroke-dasharray="28 22"/>
+    <rect width="${width}" height="${height}" fill="url(#sceneSky)"/>
+    <circle cx="${Math.round(width * (seed % 2 === 0 ? 0.5 : 0.34))}" cy="${Math.round(height * 0.30)}" r="${Math.round(Math.min(width, height) * 0.45)}" fill="url(#sceneGlow)"/>
+    <polygon points="0,${Math.round(height * 0.68)} ${Math.round(width * 0.22)},${Math.round(height * 0.48)} ${Math.round(width * 0.45)},${Math.round(height * 0.62)} ${Math.round(width * 0.72)},${Math.round(height * 0.44)} ${width},${Math.round(height * 0.60)} ${width},${height} 0,${height}" fill="#0d1119" opacity="0.72"/>
+    <polygon points="0,${Math.round(height * 0.76)} ${Math.round(width * 0.28)},${Math.round(height * 0.58)} ${Math.round(width * 0.52)},${Math.round(height * 0.70)} ${Math.round(width * 0.80)},${Math.round(height * 0.55)} ${width},${Math.round(height * 0.68)} ${width},${height} 0,${height}" fill="#07090e" opacity="0.9"/>
   `;
 
-  // Optional inline SVG karaoke caption block (used if ASS subtitle filter is bypassed)
+  // Top scene headline bar for Prompt-to-Video clarity
+  let sceneOverlaySvg = "";
+  if (options?.showOverlayText && options?.headline) {
+    const headlineY = Math.round(height * (aspectRatio === "16:9" ? 0.14 : 0.12));
+    const headFontSize = aspectRatio === "16:9" ? 30 : aspectRatio === "1:1" ? 32 : 28;
+    const subFontSize = aspectRatio === "16:9" ? 20 : 19;
+    const barW = Math.min(width - 80, 92);
+    const barX = Math.round((width - barW) / 2);
+    sceneOverlaySvg = `
+      <rect x="${barX}" y="${headlineY - headFontSize - 16}" width="${barW}" height="5" rx="3" fill="${escapeXml(accent)}"/>
+      <text x="${Math.round(width / 2)}" y="${headlineY}" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="${headFontSize}" font-weight="bold" fill="#FFFFFF" stroke="#000000" stroke-width="6" paint-order="stroke fill" text-anchor="middle" letter-spacing="1.5">${escapeXml(options.headline.toUpperCase().slice(0, 38))}</text>
+      ${
+        options.subtext
+          ? `<text x="${Math.round(width / 2)}" y="${headlineY + subFontSize + 12}" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="${subFontSize}" fill="#E2E8F0" stroke="#000000" stroke-width="4" paint-order="stroke fill" text-anchor="middle">${escapeXml(options.subtext.slice(0, 56))}</text>`
+          : ""
+      }
+    `;
+  }
+
+  // Optional inline SVG karaoke caption block
   let inlineCaptionSvg = "";
   if (activePhraseWords.length > 0) {
     const isSoloPowerWord = activePhraseWords.length === 1;
     const fontSize = isSoloPowerWord ? 70 : activePhraseWords.length <= 3 ? 60 : 52;
-    // Split into max 2 balanced lines if more than 3 words
     const lines: { word: string; globalIdx: number }[][] = [];
     if (activePhraseWords.length <= 3) {
       lines.push(activePhraseWords.map((w, idx) => ({ word: w, globalIdx: idx })));
@@ -2160,7 +2364,7 @@ function createCinematicNoirSceneSvg(
       );
     }
 
-    const startY = lines.length === 1 ? 650 : 615;
+    const startY = Math.round(height * (lines.length === 1 ? 0.52 : 0.49));
     const lineStep = fontSize + 18;
 
     inlineCaptionSvg = lines
@@ -2175,38 +2379,44 @@ function createCinematicNoirSceneSvg(
             return `<tspan fill="${fill}">${escapeXml(item.word.toUpperCase())}${suffix}</tspan>`;
           })
           .join("");
-        return `<text x="360" y="${y}" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="${fontSize}" font-weight="bold" fill="#FFFFFF" stroke="#000000" stroke-width="14" stroke-linejoin="round" paint-order="stroke fill" text-anchor="middle" letter-spacing="1.5">${tspans}</text>`;
+        return `<text x="${Math.round(width / 2)}" y="${y}" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="${fontSize}" font-weight="bold" fill="#FFFFFF" stroke="#000000" stroke-width="14" stroke-linejoin="round" paint-order="stroke fill" text-anchor="middle" letter-spacing="1.5">${tspans}</text>`;
       })
       .join("\n  ");
   }
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="1280" viewBox="0 0 720 1280">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
   <defs>
     <radialGradient id="cinemaVignette" cx="50%" cy="50%" r="68%">
-      <stop offset="0%" stop-color="#000000" stop-opacity="0.20"/>
-      <stop offset="58%" stop-color="#000000" stop-opacity="0.48"/>
-      <stop offset="100%" stop-color="#000000" stop-opacity="0.88"/>
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.18"/>
+      <stop offset="58%" stop-color="#000000" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.86"/>
     </radialGradient>
     <linearGradient id="centerContrastBand" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#000000" stop-opacity="0.55"/>
-      <stop offset="25%" stop-color="#000000" stop-opacity="0.15"/>
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.62"/>
+      <stop offset="25%" stop-color="#000000" stop-opacity="0.18"/>
       <stop offset="50%" stop-color="#000000" stop-opacity="0.38"/>
-      <stop offset="75%" stop-color="#000000" stop-opacity="0.18"/>
+      <stop offset="75%" stop-color="#000000" stop-opacity="0.20"/>
       <stop offset="100%" stop-color="#000000" stop-opacity="0.72"/>
+    </linearGradient>
+    <linearGradient id="styleWash" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="${isNoir ? "0.06" : "0.18"}"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.10"/>
     </linearGradient>
   </defs>
 
-  <!-- Full-Bleed 9:16 Cinematic Noir / Moody B-Roll -->
+  <!-- Full-Bleed B-Roll or Styled Procedural Scene -->
   ${
     brollBase64
-      ? `<rect width="720" height="1280" fill="#050507"/>
+      ? `<rect width="${width}" height="${height}" fill="#050507"/>
          <image href="data:image/jpeg;base64,${brollBase64}" x="${imgX}" y="${imgY}" width="${imgW}" height="${imgH}" preserveAspectRatio="xMidYMid slice"/>`
-      : proceduralNoirBackdrop
+      : proceduralBackdrop
   }
 
-  <!-- Dark Atmospheric Cinema Grading & Vignette -->
-  <rect width="720" height="1280" fill="url(#centerContrastBand)"/>
-  <rect width="720" height="1280" fill="url(#cinemaVignette)"/>
+  <!-- Style Tint, Cinema Grading & Vignette -->
+  <rect width="${width}" height="${height}" fill="url(#styleWash)"/>
+  <rect width="${width}" height="${height}" fill="url(#centerContrastBand)"/>
+  <rect width="${width}" height="${height}" fill="url(#cinemaVignette)"/>
+  ${sceneOverlaySvg}
 
   <!-- Optional Direct Karaoke Caption Layer -->
   ${inlineCaptionSvg}
@@ -2305,23 +2515,27 @@ function splitNarrationIntoKaraokePhrases(narration: string): KaraokePhraseChunk
 function buildSynchronizedAssSubtitles(
   scenes: VideoScene[],
   totalDurationSec: number,
-  voiceDurationSec?: number
+  voiceDurationSec?: number,
+  aspectRatio: VideoAspectRatio = "9:16"
 ): string {
+  const { width, height } = getAspectDimensions(aspectRatio);
+  const karaokeSize = aspectRatio === "16:9" ? 50 : aspectRatio === "1:1" ? 54 : 58;
+  const powerSize = aspectRatio === "16:9" ? 64 : aspectRatio === "1:1" ? 68 : 72;
   // Note: In ASS format, colors are &HAABBGGRR (Blue-Green-Red):
   // Pure White (#FFFFFF) = &H00FFFFFF
   // Neon Green (#00FF38) = &H0038FF00
   // Pure Black (#000000) = &H00000000
   const header = `[Script Info]
 ScriptType: v4.00+
-PlayResX: 720
-PlayResY: 1280
+PlayResX: ${width}
+PlayResY: ${height}
 WrapStyle: 0
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,Liberation Sans,58,&H00FFFFFF,&H0038FF00,&H00000000,&H99000000,-1,0,0,0,100,100,1.5,0,1,6.5,4,5,55,55,0,1
-Style: PowerWord,Liberation Sans,72,&H0038FF00,&H00FFFFFF,&H00000000,&H99000000,-1,0,0,0,100,100,2.0,0,1,7.5,5,5,55,55,0,1
+Style: Karaoke,Liberation Sans,${karaokeSize},&H00FFFFFF,&H0038FF00,&H00000000,&H99000000,-1,0,0,0,100,100,1.5,0,1,6.5,4,5,55,55,0,1
+Style: PowerWord,Liberation Sans,${powerSize},&H0038FF00,&H00FFFFFF,&H00000000,&H99000000,-1,0,0,0,100,100,2.0,0,1,7.5,5,5,55,55,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -2456,13 +2670,18 @@ async function processAutomationJob(jobId: string) {
         job.category,
         job.platform,
         job.targetDurationSec,
-        job.customTopic,
+        job.userPrompt || job.customTopic,
         {
           style: job.videoStyle,
           tone: job.videoTone,
           variationSeed: job.variationSeed,
+          isPromptMode: job.isPromptMode,
+          aspectRatio: job.aspectRatio || "9:16",
         }
       );
+      if (job.isPromptMode && plan.suggestedCategory) {
+        job.category = plan.suggestedCategory;
+      }
       acc.totalApiCallsTracked += 1;
       saveAccounts();
     }
@@ -2553,6 +2772,9 @@ async function processAutomationJob(jobId: string) {
         : "cinematic_color";
     const isNoirMonochrome = VIDEO_STYLE_PALETTES[selectedStyle].mono;
 
+    const aspectRatio: VideoAspectRatio = job.aspectRatio || "9:16";
+    const stylePalette = VIDEO_STYLE_PALETTES[selectedStyle];
+
     // Deterministic rotation offset based on job ID so each video gets fresh visual shots
     let poolOffset = 0;
     for (let k = 0; k < job.id.length; k++) {
@@ -2560,7 +2782,18 @@ async function processAutomationJob(jobId: string) {
     }
 
     const sceneBrollList = await Promise.all(
-      scenes.map(async (_, idx) => {
+      scenes.map(async (scene, idx) => {
+        if (job.isPromptMode) {
+          const promptPhoto = await fetchPromptVisualBase64(
+            scene.visualKeywords || job.userPrompt || job.customTopic || "",
+            isNoirMonochrome
+          );
+          if (promptPhoto) {
+            const altId = categoryPool[(poolOffset + idx) % categoryPool.length];
+            const altPhoto = await fetchCinematicBrollBase64(altId, isNoirMonochrome);
+            return [promptPhoto, altPhoto || promptPhoto];
+          }
+        }
         const photoA = categoryPool[(poolOffset + idx * 2) % categoryPool.length];
         const photoB = categoryPool[(poolOffset + idx * 2 + 1) % categoryPool.length];
         const [b64A, b64B] = await Promise.all([
@@ -2574,8 +2807,9 @@ async function processAutomationJob(jobId: string) {
     updateStage("ADDING CAPTIONS", 76);
     let lastPngPath = "";
 
-    // Render 2 dynamic camera cuts per scene (Shot A + Shot B) for a true cinematic B-roll rhythm
+    // Render 2 dynamic camera cuts per scene (Shot A + Shot B)
     for (let i = 0; i < scenes.length; i++) {
+      const scene = scenes[i];
       const sceneSec = Math.max(
         2.5,
         (sceneWordCounts[i] / totalWords) * job.targetDurationSec
@@ -2585,7 +2819,15 @@ async function processAutomationJob(jobId: string) {
 
       for (let shot = 0; shot < shotsPerScene; shot++) {
         const b64 = sceneBrollList[i]?.[shot] || null;
-        const svgContent = createCinematicNoirSceneSvg(i, shot, b64);
+        const svgContent = createCinematicNoirSceneSvg(i, shot, b64, [], -1, {
+          aspectRatio,
+          accentColor: scene.accentColor || stylePalette.colors[i % stylePalette.colors.length],
+          secondaryColor: stylePalette.colors[(i + 1) % stylePalette.colors.length],
+          isNoir: isNoirMonochrome,
+          headline: scene.visualHeadline,
+          subtext: scene.visualSubtext,
+          showOverlayText: Boolean(job.isPromptMode),
+        });
         const pngBuffer = renderSvgToPngBuffer(svgContent);
         const pngPath = path.join(jobWorkDir, `broll_s${i + 1}_v${shot + 1}.png`);
         fs.writeFileSync(pngPath, pngBuffer);
@@ -2607,7 +2849,8 @@ async function processAutomationJob(jobId: string) {
     const assContent = buildSynchronizedAssSubtitles(
       scenes,
       job.targetDurationSec,
-      voiceResult.durationSec
+      voiceResult.durationSec,
+      aspectRatio
     );
     const assFilePath = path.join(jobWorkDir, "karaoke_captions.ass");
     fs.writeFileSync(assFilePath, assContent, "utf-8");
@@ -2674,6 +2917,7 @@ async function processAutomationJob(jobId: string) {
     const current = jobs.get(jobId);
     if (current && current.quotaCharged) {
       const acc = getOrCreateAccount(current.userId, current.userEmail);
+      acc.videosUsedToday = Math.max(0, (acc.videosUsedToday || 0) - 1);
       acc.videosUsedThisMonth = Math.max(0, acc.videosUsedThisMonth - 1);
       acc.totalVideosCreated = Math.max(0, acc.totalVideosCreated - 1);
       current.quotaCharged = false;
@@ -2928,6 +3172,146 @@ automationRouter.post("/api/automation/generate", aiGenerationLimiter, requireVe
     saveJobs();
 
     // Process jobs sequentially in background so CPU isn't overloaded
+    (async () => {
+      for (const j of createdJobs) {
+        await processAutomationJob(j.id);
+      }
+    })();
+
+    const remainingAfter = Math.max(0, dailyLimit - (acc.videosUsedToday || 0));
+    return res.json({
+      success: true,
+      jobs: createdJobs,
+      dailyLimit,
+      videosRemainingToday: remainingAfter,
+      videosRemaining: remainingAfter,
+    });
+  } finally {
+    activeUserLocks.delete(userId);
+  }
+});
+
+// 2B. CREATE ANY VIDEO FROM A CUSTOM TEXT PROMPT (9:16, 16:9, or 1:1 — 100 posts/day)
+automationRouter.post("/api/automation/generate-from-prompt", aiGenerationLimiter, requireVerifiedAutomationUser, (req: Request, res: Response) => {
+  const verified = (req as any).verifiedUser as VerifiedFirebaseUser;
+  const userId = verified.uid;
+  const userEmail = verified.email;
+  const {
+    prompt,
+    aspectRatio = "9:16",
+    platform,
+    durationSec = 30,
+    videoStyle,
+    videoTone,
+    videoCount = 1,
+  } = req.body || {};
+
+  const cleanPrompt = String(prompt || "").trim().slice(0, 1500);
+  if (cleanPrompt.length < 10) {
+    return res.status(400).json({
+      error: "Please write a prompt of at least 10 characters describing the video you want to create.",
+    });
+  }
+
+  if (!checkRateLimit(`gen_${userId}`, 12, 60_000)) {
+    return res.status(429).json({
+      error: "Please wait a moment before starting more video generations.",
+    });
+  }
+
+  if (activeUserLocks.has(userId)) {
+    return res.status(409).json({
+      error: "A generation request is already being submitted. Please wait.",
+    });
+  }
+
+  activeUserLocks.add(userId);
+  try {
+    const acc = getOrCreateAccount(userId, userEmail);
+    if (acc.lastGenerationRequestedAt && Date.now() - acc.lastGenerationRequestedAt < 2000) {
+      return res.status(429).json({
+        error: "Duplicate click detected. Your video job is already queued.",
+      });
+    }
+
+    const validAspects: VideoAspectRatio[] = ["9:16", "16:9", "1:1"];
+    const selectedAspect: VideoAspectRatio = validAspects.includes(aspectRatio) ? aspectRatio : "9:16";
+
+    const validPlatforms: SocialPlatform[] = ["TikTok", "Instagram Reels", "YouTube Shorts", "YouTube"];
+    const defaultPlatform: SocialPlatform = selectedAspect === "16:9" ? "YouTube" : "TikTok";
+    const selectedPlatform: SocialPlatform = validPlatforms.includes(platform) ? platform : defaultPlatform;
+
+    const validStyles = Object.keys(VIDEO_STYLE_PALETTES) as VideoStyle[];
+    const selectedStyle: VideoStyle = validStyles.includes(videoStyle)
+      ? videoStyle
+      : "cinematic_color";
+
+    const validTones: VideoTone[] = [
+      "inspirational",
+      "bold",
+      "urgent",
+      "educational",
+      "storyteller",
+      "entertaining",
+    ];
+    const selectedTone: VideoTone = validTones.includes(videoTone) ? videoTone : "storyteller";
+
+    const parsedDuration = Math.min(60, Math.max(30, Number(durationSec) || 30));
+    const requestedCount = Math.min(5, Math.max(1, Number(videoCount) || 1));
+
+    const dailyLimit = getDailyLimit(acc);
+    const usedToday = acc.videosUsedToday || 0;
+    const remaining = Math.max(0, dailyLimit - usedToday);
+
+    if (remaining < requestedCount) {
+      return res.status(403).json({
+        error: `Daily limit reached: you have ${remaining} video post(s) remaining today (${dailyLimit}/day). It resets automatically at midnight UTC.`,
+        code: "QUOTA_EXCEEDED",
+      });
+    }
+
+    acc.lastGenerationRequestedAt = Date.now();
+    const createdJobs: AutomationJob[] = [];
+
+    for (let i = 0; i < requestedCount; i++) {
+      const styleForJob =
+        requestedCount > 1 && i > 0 && !videoStyle
+          ? validStyles[(i + acc.totalVideosCreated) % validStyles.length]
+          : selectedStyle;
+      const jobId = `prm_${Date.now()}_${i}_${crypto.randomBytes(3).toString("hex")}`;
+      const newJob: AutomationJob = {
+        id: jobId,
+        userId,
+        userEmail,
+        category: "Lifestyle",
+        platform: selectedPlatform,
+        aspectRatio: selectedAspect,
+        targetDurationSec: parsedDuration,
+        customTopic: cleanPrompt.slice(0, 140),
+        userPrompt: cleanPrompt,
+        isPromptMode: true,
+        videoStyle: styleForJob,
+        videoTone: selectedTone,
+        variationSeed: acc.totalVideosCreated + i + Math.floor(Math.random() * 50),
+        isAutoMode: false,
+        status: "QUEUED",
+        progress: 5,
+        retryCount: 0,
+        quotaCharged: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      acc.videosUsedToday = (acc.videosUsedToday || 0) + 1;
+      acc.videosUsedThisMonth += 1;
+      acc.totalVideosCreated += 1;
+      jobs.set(jobId, newJob);
+      createdJobs.push(newJob);
+    }
+
+    saveAccounts();
+    saveJobs();
+
     (async () => {
       for (const j of createdJobs) {
         await processAutomationJob(j.id);
