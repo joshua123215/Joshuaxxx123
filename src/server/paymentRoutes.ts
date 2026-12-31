@@ -292,15 +292,7 @@ async function sendPaymentNotificationEmail(tx: GhanaTransaction, baseUrl: strin
     }
   }
 
-  console.log("==================================================");
-  console.log(`📧 INSTANT PAYMENT NOTIFICATION DISPATCHED TO:`);
-  OWNER_EMAILS.forEach(e => console.log(`   - ${e}`));
-  console.log(`   Customer: ${tx.userPhone} (${networkDisplay}) - ${tx.userEmail}`);
-  console.log(`   Amount: GH₵ ${tx.amountGhs}.00 -> ${tx.recipientPhone}`);
-  console.log(`   6-Digit PIN: ${tx.unlockCode}`);
-  console.log(`   👉 ONE-CLICK APPROVE LINK: ${approveUrl}`);
-  console.log(`   👉 DECLINE LINK: ${rejectUrl}`);
-  console.log("==================================================");
+  console.log(`[Email] Payment notification dispatched for tx=${tx.id} (${maskSensitive(tx.userEmail)}, ${maskSensitive(tx.userPhone)})`);
 }
 
 export const paymentRouter = Router();
@@ -336,7 +328,7 @@ paymentRouter.post("/api/payment/ghana-initiate", paymentLimiter, async (req: Re
     const id = `momo_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
     const approveToken = crypto.randomBytes(16).toString("hex");
     const rejectToken = crypto.randomBytes(16).toString("hex");
-    const unlockCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const unlockCode = crypto.randomInt(100000, 1000000).toString();
 
     const newTx: GhanaTransaction = {
       id,
@@ -392,10 +384,15 @@ paymentRouter.post("/api/payment/ghana-initiate", paymentLimiter, async (req: Re
       }
     }
 
-    // Determine host base URL for email links
-    const protocol = req.headers["x-forwarded-proto"] || req.protocol || "https";
-    const host = req.headers["x-forwarded-host"] || req.get("host") || "localhost:3000";
-    const baseUrl = `${protocol}://${host}`;
+    // Determine safe host base URL for email links (prefer configured APP_URL)
+    const configuredAppUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+    let baseUrl = configuredAppUrl;
+    if (!baseUrl) {
+      const rawHost = String(req.get("host") || "localhost:3000").trim();
+      const safeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : "localhost:3000";
+      const protocol = process.env.NODE_ENV === "production" ? "https" : (req.protocol === "https" ? "https" : "http");
+      baseUrl = `${protocol}://${safeHost}`;
+    }
 
     // Send email notification to app owner (both joshuaocansey731@gmail.com and joshuaocansey66@gmail.com)
     sendPaymentNotificationEmail(newTx, baseUrl).catch(console.error);
@@ -453,8 +450,15 @@ paymentRouter.get("/api/payment/verify", (req: Request, res: Response) => {
     return res.status(404).send("Transaction not found or expired.");
   }
 
-  const isApprove = action === "approve" && token === tx.approveToken;
-  const isReject = action === "reject" && token === tx.rejectToken;
+  const safeEqual = (a: string, b: string) => {
+    const ba = Buffer.from(a, "utf-8");
+    const bb = Buffer.from(b, "utf-8");
+    if (ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  };
+
+  const isApprove = action === "approve" && safeEqual(token, tx.approveToken);
+  const isReject = action === "reject" && safeEqual(token, tx.rejectToken);
 
   if (!isApprove && !isReject) {
     return res.status(403).send("Invalid or expired verification token.");
@@ -558,7 +562,9 @@ paymentRouter.post("/api/payment/verify-code", paymentLimiter, (req: Request, re
     return res.status(400).json({ error: "Code must be a 6-digit numeric PIN." });
   }
 
-  if (cleanCode === tx.unlockCode) {
+  const codeBuf = Buffer.from(cleanCode, "utf-8");
+  const expectedBuf = Buffer.from(tx.unlockCode, "utf-8");
+  if (codeBuf.length === expectedBuf.length && crypto.timingSafeEqual(codeBuf, expectedBuf)) {
     tx.status = "approved";
     tx.approvedAt = new Date().toISOString();
     persistTransactions();
@@ -674,7 +680,7 @@ paymentRouter.get("/api/platform-status", async (req: Request, res: Response) =>
   });
 });
 
-paymentRouter.post("/api/platform-status/sync", (req: Request, res: Response) => {
+paymentRouter.post("/api/platform-status/sync", requireAdminAuth, (req: Request, res: Response) => {
   const { count } = req.body || {};
   if (typeof count === "number" && Number.isFinite(count) && count >= 0) {
     const safeCount = Math.min(1000000, Math.floor(count));
@@ -686,7 +692,7 @@ paymentRouter.post("/api/platform-status/sync", (req: Request, res: Response) =>
   return res.json({ success: true, stats: platformStats });
 });
 
-paymentRouter.post("/api/platform-status/record-signup", (_req: Request, res: Response) => {
+paymentRouter.post("/api/platform-status/record-signup", paymentLimiter, (_req: Request, res: Response) => {
   platformStats.totalUsers += 1;
   persistStats();
   return res.json({ success: true, totalUsers: platformStats.totalUsers });

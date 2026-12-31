@@ -16,6 +16,10 @@ import {
 import {
   requireAdminAuth,
   aiGenerationLimiter,
+  paymentLimiter,
+  isValidPhone,
+  isValidEmail,
+  sanitizeString,
   logSecurityEvent,
 } from "./security.js";
 import { verifyFirebaseIdToken, VerifiedFirebaseUser } from "./firebaseAuthVerify.js";
@@ -1061,7 +1065,7 @@ Requirements:
      - "visualKeywords": 2-3 concrete English nouns describing a real photograph to search for this scene (e.g., "accra skyline sunset", "soccer stadium crowd", "deep ocean jellyfish").`;
 
         const geminiCall = ai.interactions.create({
-          model: "gemini-helium",
+          model: "gemini-3.5-flash-lite",
           input: promptText,
           generation_config: { thinking_level: "low" },
           store: false,
@@ -2216,6 +2220,71 @@ async function fetchPromptVisualBase64(
     } catch {}
   }
 
+  const allowedHosts = new Set(["upload.wikimedia.org", "thumb.wikimedia.org"]);
+  const isAllowedImageUrl = (raw: string): URL | null => {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "https:" || !allowedHosts.has(parsed.hostname)) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
+  const downloadAndCache = async (imgUrl: URL): Promise<string | null> => {
+    const imgResp = await fetch(imgUrl.toString(), {
+      headers: { "User-Agent": "GlobalNewsStudio/1.0 (https://globalnews.site)" },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!imgResp.ok) return null;
+    const ctype = String(imgResp.headers.get("content-type") || "").toLowerCase();
+    if (!ctype.startsWith("image/jpeg") && !ctype.startsWith("image/png")) return null;
+    const rawBuf = Buffer.from(await imgResp.arrayBuffer());
+    if (rawBuf.length < 5000 || rawBuf.length > 4_000_000) return null;
+    try {
+      fs.writeFileSync(cacheFile, rawBuf);
+    } catch {}
+    return rawBuf.toString("base64");
+  };
+
+  const words = cleanKw.split(" ").filter((w) => w.length > 2);
+  const queryCandidates = Array.from(
+    new Set([cleanKw, words.slice(0, 2).join(" "), words[0]].filter((q) => q && q.length >= 2))
+  );
+
+  // 1. Primary: Wikipedia pageimages API (fast & reliable real photography)
+  for (const q of queryCandidates) {
+    try {
+      const wikiUrl = new URL("https://en.wikipedia.org/w/api.php");
+      wikiUrl.searchParams.set("action", "query");
+      wikiUrl.searchParams.set("format", "json");
+      wikiUrl.searchParams.set("generator", "search");
+      wikiUrl.searchParams.set("gsrsearch", q);
+      wikiUrl.searchParams.set("gsrlimit", "5");
+      wikiUrl.searchParams.set("prop", "pageimages");
+      wikiUrl.searchParams.set("piprop", "thumbnail");
+      wikiUrl.searchParams.set("pithumbsize", "960");
+
+      const wikiResp = await fetch(wikiUrl.toString(), {
+        headers: { "User-Agent": "GlobalNewsStudio/1.0 (https://globalnews.site)" },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!wikiResp.ok) continue;
+      const data = (await wikiResp.json()) as any;
+      if (data?.error) continue;
+      const pages = Object.values(data?.query?.pages || {}) as any[];
+      pages.sort((a, b) => (a?.index || 99) - (b?.index || 99));
+      for (const p of pages) {
+        const src = String(p?.thumbnail?.source || "");
+        const safeUrl = isAllowedImageUrl(src);
+        if (!safeUrl) continue;
+        const b64 = await downloadAndCache(safeUrl);
+        if (b64) return b64;
+      }
+    } catch {}
+  }
+
+  // 2. Fallback: Wikimedia Commons file search
   try {
     const searchUrl = new URL("https://commons.wikimedia.org/w/api.php");
     searchUrl.searchParams.set("action", "query");
@@ -2223,7 +2292,7 @@ async function fetchPromptVisualBase64(
     searchUrl.searchParams.set("generator", "search");
     searchUrl.searchParams.set("gsrnamespace", "6");
     searchUrl.searchParams.set("gsrlimit", "6");
-    searchUrl.searchParams.set("gsrsearch", `${cleanKw} filetype:bitmap`);
+    searchUrl.searchParams.set("gsrsearch", cleanKw);
     searchUrl.searchParams.set("prop", "imageinfo");
     searchUrl.searchParams.set("iiprop", "url|mime|size");
     searchUrl.searchParams.set("iiurlwidth", "960");
@@ -2234,39 +2303,20 @@ async function fetchPromptVisualBase64(
     });
     if (!apiResp.ok) return null;
     const data = (await apiResp.json()) as any;
+    if (data?.error) return null;
     const pages = Object.values(data?.query?.pages || {}) as any[];
-    const candidate = pages.find((p) => {
+    for (const p of pages) {
       const info = p?.imageinfo?.[0];
-      if (!info?.thumburl && !info?.url) return false;
+      if (!info?.thumburl && !info?.url) continue;
       const mime = String(info.mime || "").toLowerCase();
-      if (!mime.startsWith("image/jpeg") && !mime.startsWith("image/png")) return false;
-      const target = String(info.thumburl || info.url);
-      try {
-        const parsed = new URL(target);
-        return parsed.protocol === "https:" && parsed.hostname === "upload.wikimedia.org";
-      } catch {
-        return false;
-      }
-    });
-
-    if (!candidate) return null;
-    const imgUrl = new URL(candidate.imageinfo[0].thumburl || candidate.imageinfo[0].url);
-    if (imgUrl.protocol !== "https:" || imgUrl.hostname !== "upload.wikimedia.org") return null;
-
-    const imgResp = await fetch(imgUrl.toString(), {
-      headers: { "User-Agent": "GlobalNewsStudio/1.0 (https://globalnews.site)" },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!imgResp.ok) return null;
-    const rawBuf = Buffer.from(await imgResp.arrayBuffer());
-    if (rawBuf.length < 5000 || rawBuf.length > 4_000_000) return null;
-    try {
-      fs.writeFileSync(cacheFile, rawBuf);
-    } catch {}
-    return rawBuf.toString("base64");
-  } catch {
-    return null;
-  }
+      if (!mime.startsWith("image/jpeg") && !mime.startsWith("image/png")) continue;
+      const safeUrl = isAllowedImageUrl(String(info.thumburl || info.url));
+      if (!safeUrl) continue;
+      const b64 = await downloadAndCache(safeUrl);
+      if (b64) return b64;
+    }
+  } catch {}
+  return null;
 }
 
 function getAspectDimensions(aspectRatio: VideoAspectRatio = "9:16"): { width: number; height: number } {
@@ -2408,7 +2458,7 @@ function createCinematicNoirSceneSvg(
   ${
     brollBase64
       ? `<rect width="${width}" height="${height}" fill="#050507"/>
-         <image href="data:image/jpeg;base64,${brollBase64}" x="${imgX}" y="${imgY}" width="${imgW}" height="${imgH}" preserveAspectRatio="xMidYMid slice"/>`
+         <image href="data:${brollBase64.startsWith("iVBOR") ? "image/png" : "image/jpeg"};base64,${brollBase64}" x="${imgX}" y="${imgY}" width="${imgW}" height="${imgH}" preserveAspectRatio="xMidYMid slice"/>`
       : proceduralBackdrop
   }
 
@@ -3475,7 +3525,7 @@ automationRouter.post("/api/automation/auto-mode", requireVerifiedAutomationUser
 });
 
 // 5. SUBMIT PRO PLAN ($1/MONTH = GH₵ 15) PAYMENT REQUEST (GHANA MOMO + EXTENSIBLE PROVIDERS)
-automationRouter.post("/api/automation/payment/initiate", (req: Request, res: Response) => {
+automationRouter.post("/api/automation/payment/initiate", paymentLimiter, (req: Request, res: Response) => {
   const {
     userId,
     userEmail,
@@ -3485,23 +3535,28 @@ automationRouter.post("/api/automation/payment/initiate", (req: Request, res: Re
     reference = "",
   } = req.body || {};
 
-  if (!userId || !userPhone) {
-    return res.status(400).json({ error: "User ID and Ghana Mobile Money phone number are required." });
+  const cleanUserId = sanitizeString(userId, 64);
+  const cleanPhone = String(userPhone || "").replace(/[^0-9+]/g, "").slice(0, 15);
+  if (!cleanUserId || !isValidPhone(cleanPhone)) {
+    return res.status(400).json({ error: "A valid user ID and phone number are required." });
   }
+  const cleanEmail = isValidEmail(userEmail) ? String(userEmail).trim().toLowerCase().slice(0, 100) : "user@globalnews.site";
+  const validNetwork = network === "mtn" || network === "telecel" || network === "at" ? network : "telecel";
+  const validProvider = provider === "paystack" ? "paystack" : "ghana_momo";
 
-  const unlockCode = String(Math.floor(100000 + Math.random() * 900000));
+  const unlockCode = crypto.randomInt(100000, 1000000).toString();
   const paymentId = `autopay_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
 
   const record: AutomationPaymentRecord = {
     id: paymentId,
-    userId,
-    userEmail: userEmail || "user@globalnews.site",
-    userPhone: String(userPhone).trim(),
-    provider,
-    network,
+    userId: cleanUserId,
+    userEmail: cleanEmail,
+    userPhone: cleanPhone,
+    provider: validProvider,
+    network: validNetwork,
     amountUsd: PRO_PRICE_USD,
     amountGhs: PRO_PRICE_GHS,
-    reference: String(reference).trim() || `AI-PRO-${paymentId.slice(-5).toUpperCase()}`,
+    reference: sanitizeString(reference, 60) || `AI-PRO-${paymentId.slice(-5).toUpperCase()}`,
     unlockCode,
     status: "pending",
     createdAt: new Date().toISOString(),

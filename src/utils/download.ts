@@ -176,7 +176,7 @@ const showFallbackOverlay = (dataUrl: string) => {
       <p class="text-gray-400 text-sm mb-6 text-center">If the download didn't start automatically, <strong class="text-white">Long-press</strong> or <strong class="text-white">Right-click</strong> the image below and select <strong class="text-white">"Save Image As..."</strong></p>
       
       <div class="relative w-full overflow-hidden rounded-xl bg-black border border-white/5 flex items-center justify-center max-h-[60vh]">
-        <img src="${dataUrl}" class="max-w-full max-h-[60vh] object-contain" alt="Generated Image" />
+        <img id="overlay-preview-img" class="max-w-full max-h-[60vh] object-contain" alt="Generated Image" />
       </div>
       <button id="retry-download-btn" class="mt-6 px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-full transition-colors w-full sm:w-auto">
         Retry Download
@@ -185,6 +185,10 @@ const showFallbackOverlay = (dataUrl: string) => {
   `;
 
   document.body.appendChild(overlay);
+  const previewImg = document.getElementById('overlay-preview-img') as HTMLImageElement | null;
+  if (previewImg && dataUrl.startsWith('data:image/')) {
+    previewImg.src = dataUrl;
+  }
 
   document.getElementById('close-overlay-btn')?.addEventListener('click', () => {
     document.body.removeChild(overlay);

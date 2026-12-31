@@ -85,16 +85,13 @@ function requireProviderBearerAuth(req: Request, res: Response, next: NextFuncti
 }
 
 function resolveRequestBaseUrl(req: Request): string {
-  const protoHeader = req.headers["x-forwarded-proto"];
-  const proto =
-    typeof protoHeader === "string" && protoHeader.trim()
-      ? protoHeader.split(",")[0].trim()
-      : req.protocol || "https";
-  const hostHeader = req.headers["x-forwarded-host"];
-  const host =
-    typeof hostHeader === "string" && hostHeader.trim()
-      ? hostHeader.split(",")[0].trim()
-      : req.get("host") || "joshuaxxx123.onrender.com";
+  const configuredAppUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  if (configuredAppUrl) {
+    return configuredAppUrl;
+  }
+  const rawHost = String(req.get("host") || "joshuaxxx123.onrender.com").trim();
+  const host = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : "joshuaxxx123.onrender.com";
+  const proto = process.env.NODE_ENV === "production" ? "https" : (req.protocol === "https" ? "https" : "http");
   return `${proto}://${host}`;
 }
 

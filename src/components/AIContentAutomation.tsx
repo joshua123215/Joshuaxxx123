@@ -350,8 +350,14 @@ export default function AIContentAutomation({ user, onOpenAuth }: AIContentAutom
             setDefaultVoiceName(res.data.voiceSummary.defaultVoiceName);
           }
         }
-      } catch (err) {
+      } catch (err: any) {
         console.error('Failed to fetch automation dashboard:', err);
+        if (!silent) {
+          const msg =
+            err?.response?.data?.error ||
+            'Unable to connect to the AI Video Studio server. Please check your sign-in and try again.';
+          setFeedbackBanner({ type: 'error', text: msg });
+        }
       } finally {
         if (!silent) setIsLoadingDashboard(false);
       }

@@ -174,28 +174,44 @@ if (process.env.GEMINI_API_KEY) {
 
 app.post("/api/recommend-movies", async (req, res) => {
   try {
-    const { query, language } = req.body;
-    const preferredLang = typeof language === "string" && language.trim() ? language.trim().slice(0, 40) : "English";
-    if (!ai) {
-      return res.status(500).json({ error: "Gemini API key not configured." });
+    const query = sanitizeString(req.body?.query, 120);
+    if (!query || query.length < 2) {
+      return res.status(400).json({ error: "Please enter a search keyword." });
     }
-    const response = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
-      contents: `You are a movie recommendation engine. The user searched for: "${query}". Provide a JSON list of 10 movie titles that exactly match this theme, genre, or keyword. Prioritize movies whose spoken language is ${preferredLang} (or widely available in ${preferredLang} audio). Output ONLY a valid JSON array of strings, e.g. ["Movie 1", "Movie 2"]. Do not include any markdown formatting.`,
-      config: {
-        responseMimeType: "application/json"
-      }
-    });
-    const resultText = response.text;
+    const preferredLang = sanitizeString(req.body?.language, 40) || "English";
+    if (!ai) {
+      return res.status(500).json({ error: "Movie recommendation service is not configured." });
+    }
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: "gemini-3.5-flash-lite",
+        input: `You are a movie recommendation engine. The user searched for: "${query}". Provide 10 movie titles that match this theme, genre, or keyword, prioritizing ${preferredLang} audio.`,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "array",
+            items: { type: "string" },
+          },
+        },
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("AI timeout")), 10000)),
+    ]);
+    const resultText = interaction.output_text?.trim();
     if (resultText) {
        const titles = JSON.parse(resultText);
-       recordMovieRecommendations(Array.isArray(titles) ? titles.length : 1);
-       res.json({ titles });
+       const safeTitles = Array.isArray(titles)
+         ? titles.filter((t): t is string => typeof t === "string").slice(0, 12)
+         : [];
+       recordMovieRecommendations(safeTitles.length || 1);
+       res.json({ titles: safeTitles });
     } else {
-       res.status(500).json({ error: "No response from Gemini" });
+       res.status(500).json({ error: "No recommendations returned." });
     }
   } catch (error: any) {
-    console.error("Gemini recommendation error:", error);
+    console.error("Gemini recommendation error:", error?.message || error);
     if (error?.status === 503 || error?.message?.includes("503") || error?.message?.includes("high demand") || error?.status === "UNAVAILABLE") {
       return res.status(503).json({ error: "The AI recommendation service is currently experiencing high demand. Please try again later." });
     }
@@ -206,7 +222,8 @@ app.post("/api/recommend-movies", async (req, res) => {
 app.post("/api/generate-promo-copy", async (req, res) => {
   try {
     recordPromoCopyGenerated();
-    const { targetAudience, campaignTheme } = req.body || {};
+    const targetAudience = sanitizeString(req.body?.targetAudience, 100) || "General Readers & Youth in Ghana";
+    const campaignTheme = sanitizeString(req.body?.campaignTheme, 100) || "Founding Readers Milestone";
     if (!ai) {
       return res.json({
         ribbon: "BE ONE OF OUR",
@@ -226,37 +243,54 @@ app.post("/api/generate-promo-copy", async (req, res) => {
       });
     }
 
-    const prompt = `You are a world-class marketing copywriter creating copy for a physical promotional flyer and street poster for "Global News" (a modern Ghanaian & global news platform at globalnews.site).
-Target audience: ${targetAudience || "General Readers & Youth in Ghana"}
-Campaign theme: ${campaignTheme || "Founding Readers Milestone"}
+    const prompt = `You are a world-class marketing copywriter creating copy for a promotional poster for "Global News" (a modern Ghanaian & global news platform at globalnews.site).
+Target audience: ${targetAudience}
+Campaign theme: ${campaignTheme}
 
-Output a JSON object with:
-- ribbon: short punchy ribbon line (e.g. "BE ONE OF OUR", "CAMPUS VIP ACCESS", "BE THE FIRST TO KNOW")
-- milestonePrefix: 1 word uppercase (e.g. "FIRST", "TOP", "JOIN", "NEXT")
-- milestoneNumber: milestone quantity with comma (e.g. "1,000", "5,000", "10,000")
-- badgeSubtext: uppercase banner text (e.g. "FOUNDING READERS!", "STUDENT LEADERS!", "DAILY SUBSCRIBERS!")
-- tagline: brand motto (e.g. "YOUR WORLD. YOUR NEWS. YOUR VOICE.")
-- breakingHeadline: a realistic breaking news headline (focused on Ghana or international events)
-- topStories: an array of 3 realistic short news headlines
-- scanCta: uppercase call to action for the QR code (e.g. "SCAN ME!", "GRAB ACCESS!")
-- visitCta: uppercase button text (e.g. "VISIT NOW", "READ FREE")
-- footerText: footer domain prompt (e.g. "VISIT TODAY: globalnews.site")
-
-Output ONLY valid JSON without any markdown formatting.`;
+Return JSON with:
+- ribbon: short punchy ribbon line
+- milestonePrefix: 1 word uppercase
+- milestoneNumber: milestone quantity with comma
+- badgeSubtext: uppercase banner text
+- tagline: brand motto
+- breakingHeadline: realistic breaking news headline (Ghana or international)
+- topStories: array of 3 realistic short news headlines
+- scanCta: uppercase QR code CTA
+- visitCta: uppercase button text
+- footerText: footer domain prompt`;
 
     const fetchGemini = async () => {
-      const response = await ai!.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json"
-        }
+      const response = await ai!.interactions.create({
+        model: "gemini-3.5-flash-lite",
+        input: prompt,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              ribbon: { type: "string" },
+              milestonePrefix: { type: "string" },
+              milestoneNumber: { type: "string" },
+              badgeSubtext: { type: "string" },
+              tagline: { type: "string" },
+              breakingHeadline: { type: "string" },
+              topStories: { type: "array", items: { type: "string" } },
+              scanCta: { type: "string" },
+              visitCta: { type: "string" },
+              footerText: { type: "string" },
+            },
+            required: ["ribbon", "milestonePrefix", "milestoneNumber", "badgeSubtext", "tagline", "breakingHeadline", "topStories", "scanCta", "visitCta", "footerText"],
+          },
+        },
       });
-      return response.text;
+      return response.output_text?.trim();
     };
 
     const timeoutPromise = new Promise<string | undefined>((_, reject) =>
-      setTimeout(() => reject(new Error("Gemini timeout")), 5000)
+      setTimeout(() => reject(new Error("Gemini timeout")), 7000)
     );
 
     const text = await Promise.race([fetchGemini(), timeoutPromise]);
@@ -363,6 +397,21 @@ app.get("/api/proxy-image", async (req, res) => {
       return res.status(response.status).send("Failed to fetch image");
     }
 
+    const rawContentType = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const allowedImageTypes = new Set([
+      'image/jpeg',
+      'image/jpg',
+      'image/png',
+      'image/webp',
+      'image/gif',
+      'image/avif',
+      'image/x-icon',
+      'image/vnd.microsoft.icon',
+    ]);
+    if (!allowedImageTypes.has(rawContentType)) {
+      return res.status(415).send("Unsupported image media type.");
+    }
+
     const arrayBuffer = await response.arrayBuffer();
     // Cap image size to 15MB to prevent memory exhaustion
     if (arrayBuffer.byteLength > 15 * 1024 * 1024) {
@@ -371,7 +420,8 @@ app.get("/api/proxy-image", async (req, res) => {
     const buffer = Buffer.from(arrayBuffer);
     
     recordImageProxied();
-    res.set('Content-Type', response.headers.get('content-type') || 'image/jpeg');
+    res.set('Content-Type', rawContentType === 'image/jpg' ? 'image/jpeg' : rawContentType);
+    res.set('X-Content-Type-Options', 'nosniff');
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     res.set('Cache-Control', 'public, max-age=86400');
     res.send(buffer);
@@ -1030,7 +1080,9 @@ async function downloadTorrentMovieToFile(params: {
       )[0];
 
       const totalBytes = targetFile.length || 1;
-      const ext = path.extname(targetFile.name || ".mp4") || ".mp4";
+      const rawExt = path.extname(targetFile.name || ".mp4").toLowerCase();
+      const allowedExts = new Set([".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm"]);
+      const ext = allowedExts.has(rawExt) ? rawExt : ".mp4";
       const outPath = path.join(workDir, `movie_source${ext}`);
 
       const readStream = targetFile.createReadStream();
@@ -1106,7 +1158,6 @@ function safeTimingEqual(a: string, b: string): boolean {
 }
 
 function isAuthorizedForDriveJob(req: express.Request, job: DriveSaveJob, providedJobKey?: string): boolean {
-  if (extractBearerToken(req)) return true;
   const headerKey = typeof req.headers["x-job-key"] === "string" ? req.headers["x-job-key"].trim() : "";
   const key = (providedJobKey || headerKey || "").trim();
   return Boolean(key && job.jobKey && safeTimingEqual(key, job.jobKey));
@@ -1242,23 +1293,21 @@ async function runDriveSaveJob(params: {
 
       let torrentSource: Buffer | string | null = null;
       if (torrentUrl) {
-        const urlCheck = await resolveSafeRedirectUrl(torrentUrl);
-        if (isCancelled()) throw new Error("JOB_CANCELLED");
-        if (urlCheck.ok && urlCheck.finalUrl) {
-          try {
-            const tRes = await fetch(urlCheck.finalUrl, {
-              signal: AbortSignal.timeout(12000),
-              headers: { "User-Agent": BROWSER_USER_AGENT },
-            });
-            if (tRes.ok) {
-              const buf = Buffer.from(await tRes.arrayBuffer());
-              if (buf.byteLength > 0 && buf.byteLength < 10 * 1024 * 1024) {
-                torrentSource = buf;
-              }
+        try {
+          const tRes = await safeFetchPublicUrl(torrentUrl, {
+            timeoutMs: 12000,
+            headers: { "User-Agent": BROWSER_USER_AGENT },
+          });
+          if (isCancelled()) throw new Error("JOB_CANCELLED");
+          if (tRes.ok) {
+            const buf = Buffer.from(await tRes.arrayBuffer());
+            if (buf.byteLength > 0 && buf.byteLength < 10 * 1024 * 1024) {
+              torrentSource = buf;
             }
-          } catch {
-            // fallback to magnet
           }
+        } catch (err: any) {
+          if (err?.message === "JOB_CANCELLED") throw err;
+          // fallback to magnet
         }
       }
 
@@ -1425,7 +1474,6 @@ app.get("/api/drive/files", async (req, res) => {
 
 app.post("/api/drive/jobs/batch-status", (req, res) => {
   const list = Array.isArray(req.body?.jobs) ? req.body.jobs.slice(0, 25) : [];
-  const hasBearer = Boolean(extractBearerToken(req));
   const resolvedJobs: any[] = [];
   const missingIds: string[] = [];
 
@@ -1440,7 +1488,7 @@ app.post("/api/drive/jobs/batch-status", (req, res) => {
       continue;
     }
 
-    if (hasBearer || (jobKey && job.jobKey && safeTimingEqual(jobKey, job.jobKey))) {
+    if (jobKey && job.jobKey && safeTimingEqual(jobKey, job.jobKey)) {
       resolvedJobs.push(serializeDriveJob(job));
     }
   }
@@ -1580,7 +1628,7 @@ app.post("/api/drive/save-movie", async (req, res) => {
       }
     }
 
-    const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    const jobId = `${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
     const jobKey = crypto.randomBytes(24).toString("hex");
     const now = Date.now();
     driveSaveJobs.set(jobId, {
@@ -1806,17 +1854,22 @@ const CATEGORY_FEEDS: Record<string, { url: string; source: string }[]> = {
 
 app.get("/api/proxy-apibay", async (req, res) => {
   try {
-    const q = req.query.q;
+    const q = sanitizeString(req.query.q, 100);
     if (!q) {
       return res.status(400).send("Query is required");
     }
-    const response = await fetch(`https://apibay.org/q.php?q=${encodeURIComponent(q)}`);
+    const response = await fetch(`https://apibay.org/q.php?q=${encodeURIComponent(q)}`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      return res.status(502).send("Upstream movie lookup failed");
+    }
     const data = await response.json();
     recordMovieLookup();
     res.json(data);
   } catch (error) {
-    console.error("Error proxying apibay:", error);
-    res.status(500).send("Error proxying apibay");
+    console.error("Error proxying apibay:", (error as Error)?.message || error);
+    res.status(502).send("Error proxying apibay");
   }
 });
 
@@ -1827,13 +1880,18 @@ app.get("/api/proxy-yts", async (req, res) => {
     if (!imdbId || !/^[a-zA-Z0-9_-]{2,24}$/.test(imdbId)) {
       return res.status(400).send("Valid imdb_id is required");
     }
-    const response = await fetch(`https://movies-api.accel.li/api/v2/movie_details.json?imdb_id=${encodeURIComponent(imdbId)}`);
+    const response = await fetch(`https://movies-api.accel.li/api/v2/movie_details.json?imdb_id=${encodeURIComponent(imdbId)}`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      return res.status(502).send("Upstream movie details lookup failed");
+    }
     const data = await response.json();
     recordMovieLookup();
     res.json(data);
   } catch (error) {
-    console.error("Error proxying yts:", error);
-    res.status(500).send("Error proxying yts");
+    console.error("Error proxying yts:", (error as Error)?.message || error);
+    res.status(502).send("Error proxying yts");
   }
 });
 
@@ -1844,8 +1902,12 @@ app.get("/api/movies/recent", async (req, res) => {
     const englishOnly = langParam !== "all";
     const fetchLimit = englishOnly ? 50 : 24;
     const response = await fetch(
-      `https://movies-api.accel.li/api/v2/list_movies.json?limit=${fetchLimit}&sort_by=${sortBy}&order_by=desc&minimum_rating=5${englishOnly ? "&language=en" : ""}`
+      `https://movies-api.accel.li/api/v2/list_movies.json?limit=${fetchLimit}&sort_by=${sortBy}&order_by=desc&minimum_rating=5${englishOnly ? "&language=en" : ""}`,
+      { signal: AbortSignal.timeout(8000) }
     );
+    if (!response.ok) {
+      return res.status(502).json({ error: "Movie catalog temporarily unavailable." });
+    }
     const data: any = await response.json();
     if (englishOnly && Array.isArray(data?.data?.movies)) {
       const englishMovies = data.data.movies.filter(

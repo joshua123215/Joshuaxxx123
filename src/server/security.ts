@@ -76,17 +76,18 @@ export function logSecurityEvent(
 // BONUS B2: SERVER-SIDE REQUEST FORGERY (SSRF) PROTECTION
 // ============================================================================
 const BLOCKED_HOST_PATTERNS = [
-  /^localhost$/i,
-  /\.localhost$/i,
+  /^localhost\.?$/i,
+  /\.localhost\.?$/i,
   /^127\./,
   /^0\./,
   /^10\./,
+  /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./, // CGNAT internal range
   /^172\.(1[6-9]|2[0-9]|3[0-1])\./,
   /^192\.168\./,
   /^169\.254\./, // AWS / GCP metadata IP
-  /^metadata\.google\.internal$/i,
-  /\.internal$/i,
-  /\.local$/i,
+  /^metadata\.google\.internal\.?$/i,
+  /\.internal\.?$/i,
+  /\.local\.?$/i,
   /^::1$/,
   /^::$/,
   /^::ffff:/i,
@@ -260,6 +261,14 @@ export function blockSensitiveFileRequests(req: Request, res: Response, next: Ne
     urlPath === "/dockerfile" ||
     urlPath === "/render.yaml" ||
     urlPath === "/firestore.rules" ||
+    urlPath === "/metadata.json" ||
+    urlPath === "/news.io.zip" ||
+    urlPath === "/wait.sh" ||
+    urlPath.startsWith("/fix_") ||
+    urlPath.startsWith("/test-") ||
+    urlPath.startsWith("/add_og_image") ||
+    urlPath.startsWith("/update_moviesearch") ||
+    urlPath.startsWith("/restore_syntax") ||
     urlPath === "/security_map.md" ||
     urlPath === "/security_report.md" ||
     urlPath === "/security_review.md" ||
