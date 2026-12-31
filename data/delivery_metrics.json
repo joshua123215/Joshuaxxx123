@@ -1,11 +1,11 @@
 {
   "startedAt": "2026-12-24T20:57:10.503Z",
-  "lastUpdatedAt": "2026-12-27T11:27:18.796Z",
-  "totalPageVisits": 16,
-  "totalApiRequests": 8,
-  "newsFeedsDelivered": 4,
-  "newsArticlesDelivered": 144,
-  "newsSearchesDelivered": 0,
+  "lastUpdatedAt": "2026-12-31T20:13:59.787Z",
+  "totalPageVisits": 19,
+  "totalApiRequests": 42,
+  "newsFeedsDelivered": 27,
+  "newsArticlesDelivered": 1155,
+  "newsSearchesDelivered": 9,
   "movieCatalogDelivered": 0,
   "movieQueriesDelivered": 0,
   "movieTrailersDelivered": 0,
@@ -15,7 +15,14 @@
   "imagesProxied": 0,
   "promoCopyGenerated": 0,
   "categoryDeliveries": {
-    "Top Stories": 72,
-    "Ghana": 72
+    "Top Stories": 241,
+    "Ghana": 144,
+    "World": 72,
+    "Politics": 72,
+    "Business": 78,
+    "Technology": 72,
+    "Sports": 71,
+    "Entertainment": 72,
+    "Health": 72
   }
 }

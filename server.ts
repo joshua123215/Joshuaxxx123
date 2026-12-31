@@ -1831,7 +1831,7 @@ const CATEGORY_FEEDS: Record<string, { url: string; source: string }[]> = {
   ],
   "Business": [
     { url: 'https://feeds.bbci.co.uk/news/business/rss.xml', source: 'BBC Business' },
-    { url: 'https://finance.yahoo.com/news/rss', source: 'Yahoo Finance' },
+    { url: 'https://rss.nytimes.com/services/xml/rss/nyt/Business.xml', source: 'NY Times Business' },
   ],
   "Technology": [
     { url: 'https://feeds.bbci.co.uk/news/technology/rss.xml', source: 'BBC Tech' },
@@ -2295,19 +2295,203 @@ app.get('/api/og-image', async (req, res) => {
   }
 });
 
-// In-memory Stale-While-Revalidate cache for /api/news
+// In-memory + disk-persisted rolling archive for unlimited articles
 const NEWS_CACHE_FRESH_MS = 3 * 60 * 1000;
 const NEWS_CACHE_STALE_MS = 30 * 60 * 1000;
+const NEWS_ARCHIVE_FILE = path.resolve(process.cwd(), "data", "news_archive.json");
+const MAX_ARCHIVE_PER_CATEGORY = 1000;
 const newsCache = new Map<string, { items: any[]; fetchedAt: number }>();
 const inFlightNewsFetches = new Map<string, Promise<any[]>>();
+const expansionCursorMap = new Map<string, number>();
+
+const EXPANDED_CATEGORY_QUERIES: Record<string, string[]> = {
+  "Top Stories": [
+    "breaking world news when:2d",
+    "global headlines politics economy when:7d",
+    "international news summit crisis when:14d",
+    "major world events science tech when:30d",
+    "africa europe asia americas news when:60d",
+  ],
+  "Ghana": [
+    "Ghana news when:3d",
+    "Accra Ghana politics economy when:7d",
+    "Ghana sports entertainment tech when:14d",
+    "Ghana business infrastructure education when:30d",
+    "West Africa Ghana headlines when:60d",
+  ],
+  "World": [
+    "world news headlines when:2d",
+    "international diplomacy global news when:7d",
+    "Europe Asia Middle East Africa news when:14d",
+    "global affairs climate economy when:30d",
+    "United Nations world report when:60d",
+  ],
+  "Politics": [
+    "world politics election policy when:3d",
+    "parliament congress government news when:7d",
+    "international relations diplomacy when:14d",
+    "elections legislation policy reform when:30d",
+    "global political analysis when:60d",
+  ],
+  "Business": [
+    "global business markets finance when:3d",
+    "economy inflation trade stocks when:7d",
+    "startups banking investment news when:14d",
+    "energy oil tech earnings when:30d",
+    "world economic outlook when:60d",
+  ],
+  "Technology": [
+    "technology AI software news when:3d",
+    "cybersecurity cloud smartphones startups when:7d",
+    "robotics chips space tech when:14d",
+    "science innovation apps gadgets when:30d",
+    "future technology breakthroughs when:60d",
+  ],
+  "Sports": [
+    "football soccer premier league news when:2d",
+    "sports headlines basketball tennis when:7d",
+    "champions league transfers athletics when:14d",
+    "boxing formula 1 cricket news when:30d",
+    "african football CAF world cup when:60d",
+  ],
+  "Entertainment": [
+    "entertainment movies music celebrity when:3d",
+    "hollywood streaming netflix box office when:7d",
+    "afrobeats music festivals awards when:14d",
+    "television culture arts books when:30d",
+    "film releases concert tours when:60d",
+  ],
+  "Health": [
+    "health medical research news when:3d",
+    "nutrition fitness mental health when:7d",
+    "medicine vaccines hospital breakthroughs when:14d",
+    "WHO global health wellness when:30d",
+    "sleep longevity disease prevention when:60d",
+  ],
+};
+
+function loadNewsArchiveFromDisk() {
+  try {
+    if (!fs.existsSync(NEWS_ARCHIVE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(NEWS_ARCHIVE_FILE, "utf-8"));
+    if (raw && typeof raw === "object") {
+      for (const [cat, list] of Object.entries(raw)) {
+        if (CATEGORY_FEEDS[cat] && Array.isArray(list) && list.length > 0) {
+          newsCache.set(cat, { items: list.slice(0, MAX_ARCHIVE_PER_CATEGORY), fetchedAt: 0 });
+        }
+      }
+    }
+  } catch {}
+}
+
+let archivePersistTimer: ReturnType<typeof setTimeout> | null = null;
+function schedulePersistNewsArchive() {
+  if (archivePersistTimer) return;
+  archivePersistTimer = setTimeout(() => {
+    archivePersistTimer = null;
+    try {
+      const dir = path.dirname(NEWS_ARCHIVE_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const dump: Record<string, any[]> = {};
+      for (const [cat, entry] of newsCache.entries()) {
+        dump[cat] = entry.items.slice(0, MAX_ARCHIVE_PER_CATEGORY);
+      }
+      fs.writeFileSync(NEWS_ARCHIVE_FILE, JSON.stringify(dump), "utf-8");
+    } catch {}
+  }, 1500);
+}
+
+loadNewsArchiveFromDisk();
+
+function mergeArchiveItems(category: string, incoming: any[], updateFetchedAt = false): any[] {
+  const existing = newsCache.get(category)?.items || [];
+  const merged = [...incoming, ...existing].filter(
+    (item) => item && item.title && /^https?:\/\//i.test(String(item.link || ""))
+  );
+  const seen = new Set<string>();
+  const unique: any[] = [];
+  for (const item of merged) {
+    const key = String(item.link || item.title).trim().toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(item);
+    }
+  }
+  unique.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  const capped = unique.slice(0, MAX_ARCHIVE_PER_CATEGORY).map((item, idx) => ({
+    ...item,
+    id: idx + 1,
+    isTopStory: category === "Top Stories" ? idx < 5 : idx < 3,
+  }));
+  newsCache.set(category, {
+    items: capped,
+    fetchedAt: updateFetchedAt ? Date.now() : (newsCache.get(category)?.fetchedAt || 0),
+  });
+  schedulePersistNewsArchive();
+  return capped;
+}
 
 function cleanSummaryText(raw: string, maxLen = 260): string {
   const plain = String(raw || "")
     .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
     .replace(/\s+/g, " ")
     .trim();
   if (plain.length <= maxLen) return plain;
   return plain.slice(0, maxLen).trimEnd() + "...";
+}
+
+async function expandCategoryNewsArchive(category: string): Promise<any[]> {
+  const queries = EXPANDED_CATEGORY_QUERIES[category] || EXPANDED_CATEGORY_QUERIES["Top Stories"];
+  const cursor = expansionCursorMap.get(category) ?? 0;
+  const query = queries[cursor % queries.length];
+  expansionCursorMap.set(category, cursor + 1);
+
+  const isGhana = category === "Ghana";
+  const feedUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${isGhana ? "en-GH" : "en-US"}&gl=${isGhana ? "GH" : "US"}&ceid=${isGhana ? "GH:en" : "US:en"}`;
+
+  try {
+    const feed: any = await Promise.race([
+      parser.parseURL(feedUrl),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Expansion timeout")), 6500)),
+    ]);
+    const items = (feed.items || []).map((item: any) => {
+      const rawTitle = String(item.title || "").trim();
+      let source = typeof item.source === "string" ? item.source : (item.source?._ || "");
+      let cleanTitle = rawTitle;
+      if (!source && rawTitle.includes(" - ")) {
+        const parts = rawTitle.split(" - ");
+        source = parts.pop() || "GlobalNews";
+        cleanTitle = parts.join(" - ").trim() || rawTitle;
+      }
+      source = String(source || "GlobalNews").trim();
+      const pubTime = item.pubDate ? new Date(item.pubDate) : null;
+      const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
+      const summary = cleanSummaryText(item.contentSnippet || item.content || "", 260);
+      return {
+        source,
+        time: pubTime && !isNaN(pubTime.getTime()) ? pubTime.toISOString() : "RECENT",
+        timestamp,
+        title: cleanTitle,
+        summary: summary && summary.toLowerCase() !== cleanTitle.toLowerCase()
+          ? summary
+          : `${cleanTitle} — Read the full report from ${source}.`,
+        likes: 0,
+        comments: 0,
+        image: null,
+        link: typeof item.link === "string" ? item.link.trim() : "",
+      };
+    });
+    if (items.length > 0) {
+      return mergeArchiveItems(category, items, false);
+    }
+  } catch (err: any) {
+    console.warn(`[NewsArchive] Expansion warning for ${category}:`, err?.message || err);
+  }
+  return newsCache.get(category)?.items || [];
 }
 
 async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
@@ -2324,7 +2508,7 @@ async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
         );
         const feed: any = await Promise.race([parser.parseURL(feedConfig.url), timeoutPromise]);
 
-        return (feed.items || []).slice(0, 18).map((item: any) => {
+        return (feed.items || []).map((item: any) => {
           let imageUrl: string | null = null;
           if (item.media && item.media.$ && item.media.$.url) {
             imageUrl = item.media.$.url;
@@ -2350,16 +2534,18 @@ async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
           }
           const pubTime = item.pubDate ? new Date(item.pubDate) : null;
           const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
+          const cleanTitle = String(item.title || "").trim();
+          const cleanSummary = cleanSummaryText(item.contentSnippet || item.content || "", 260);
           return {
             source: feedConfig.source,
             time: pubTime && !isNaN(pubTime.getTime()) ? pubTime.toISOString() : "RECENT",
             timestamp,
-            title: String(item.title || "").trim(),
-            summary: cleanSummaryText(item.contentSnippet || item.content || "", 260),
+            title: cleanTitle,
+            summary: cleanSummary || `${cleanTitle} — Read the full story from ${feedConfig.source}.`,
             likes: 0,
             comments: 0,
             image: imageUrl || null,
-            link: item.link
+            link: typeof item.link === "string" ? item.link.trim() : ""
           };
         });
       } catch (feedError: any) {
@@ -2369,32 +2555,16 @@ async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
     });
 
     const results = await Promise.all(feedPromises);
-    const allItems = results.flat().filter((item) => item.title);
-    allItems.sort((a, b) => b.timestamp - a.timestamp);
-
-    const seen = new Set<string>();
-    const uniqueItems: any[] = [];
-    for (const item of allItems) {
-      const identifier = item.link || item.title;
-      if (!seen.has(identifier)) {
-        seen.add(identifier);
-        uniqueItems.push(item);
-      }
-    }
-
-    const finalItems = uniqueItems.slice(0, 36).map((item, index) => ({
-      ...item,
-      id: index + 1,
-      isTopStory: category === "Top Stories" ? index < 5 : index < 3
-    }));
+    const allItems = results.flat().filter((item) => item.title && /^https?:\/\//i.test(item.link));
+    const finalItems = allItems.length > 0
+      ? mergeArchiveItems(category, allItems, true)
+      : (newsCache.get(category)?.items || []);
 
     if (finalItems.length > 0) {
-      newsCache.set(category, { items: finalItems, fetchedAt: Date.now() });
-      // Non-blocking warmup of og:image URLs for first 6 image-less cards
+      // Non-blocking warmup of og:image URLs for image-less cards (e.g., Al Jazeera)
       const missingLinks = finalItems
-        .slice(0, 14)
         .filter((it) => !it.image && it.link)
-        .slice(0, 6)
+        .slice(0, 16)
         .map((it) => it.link);
       if (missingLinks.length > 0) {
         Promise.allSettled(
@@ -2425,41 +2595,55 @@ app.get("/api/news", async (req, res) => {
     const rawCat = typeof req.query.category === "string" ? req.query.category.trim() : "Top Stories";
     const category = CATEGORY_FEEDS[rawCat] ? rawCat : "Top Stories";
     const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+    const expandRequested = req.query.expand === "1" || req.query.expand === "true";
+    const offset = Math.max(0, Math.min(2000, parseInt(String(req.query.offset || "0"), 10) || 0));
+    const limit = Math.max(6, Math.min(100, parseInt(String(req.query.limit || "36"), 10) || 36));
+
+    const sendSlice = (items: any[], cacheState: string, maxAge = 120) => {
+      const sliced = items.slice(offset, offset + limit);
+      const hasMore = offset + limit < items.length || (expansionCursorMap.get(category) ?? 0) < (EXPANDED_CATEGORY_QUERIES[category]?.length || 5);
+      res.setHeader("Cache-Control", `public, max-age=${maxAge}, stale-while-revalidate=600`);
+      res.setHeader("X-News-Cache", cacheState);
+      res.setHeader("X-Total-Articles", String(items.length));
+      res.setHeader("X-Offset", String(offset));
+      res.setHeader("X-Limit", String(limit));
+      res.setHeader("X-Has-More", String(hasMore));
+      recordNewsDelivery(category, sliced.length);
+      return res.json(sliced);
+    };
 
     const cached = newsCache.get(category);
     const age = cached ? Date.now() - cached.fetchedAt : Infinity;
 
+    // Expand archive dynamically when user scrolls past the currently cached items
+    if (expandRequested && cached && offset + limit > cached.items.length) {
+      const expanded = await expandCategoryNewsArchive(category);
+      return sendSlice(expanded, "EXPANDED", 60);
+    }
+
     // 1. Fresh cache hit -> respond immediately
-    if (!forceRefresh && cached && age < NEWS_CACHE_FRESH_MS) {
-      res.setHeader("Cache-Control", "public, max-age=120, stale-while-revalidate=600");
-      res.setHeader("X-News-Cache", "HIT");
-      recordNewsDelivery(category, cached.items.length);
-      return res.json(cached.items);
+    if (!forceRefresh && cached && cached.items.length > 0 && age < NEWS_CACHE_FRESH_MS) {
+      return sendSlice(cached.items, "HIT", 120);
     }
 
     // 2. Stale cache hit -> respond immediately & refresh in the background
-    if (!forceRefresh && cached && age < NEWS_CACHE_STALE_MS) {
-      res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=600");
-      res.setHeader("X-News-Cache", "STALE");
-      recordNewsDelivery(category, cached.items.length);
+    if (!forceRefresh && cached && cached.items.length > 0 && age < NEWS_CACHE_STALE_MS) {
       fetchCategoryNewsFromFeeds(category).catch(() => {});
-      return res.json(cached.items);
+      return sendSlice(cached.items, "STALE", 60);
     }
 
     // 3. Cold miss or explicit refresh -> fetch upstream (deduplicated)
-    const freshItems = await fetchCategoryNewsFromFeeds(category);
+    let freshItems = await fetchCategoryNewsFromFeeds(category);
+    if (expandRequested && offset + limit > freshItems.length) {
+      freshItems = await expandCategoryNewsArchive(category);
+    }
     if (freshItems.length > 0) {
-      res.setHeader("Cache-Control", "public, max-age=120, stale-while-revalidate=600");
-      res.setHeader("X-News-Cache", "MISS");
-      recordNewsDelivery(category, freshItems.length);
-      return res.json(freshItems);
+      return sendSlice(freshItems, "MISS", 120);
     }
 
     // 4. Upstream failed completely -> serve stale cache if available
     if (cached && cached.items.length > 0) {
-      res.setHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
-      res.setHeader("X-News-Cache", "FALLBACK");
-      return res.json(cached.items);
+      return sendSlice(cached.items, "FALLBACK", 30);
     }
 
     return res.json([]);

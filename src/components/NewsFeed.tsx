@@ -1,5 +1,5 @@
-import React from "react";
-import { RefreshCw, Bookmark, Clock, Share2, MoreHorizontal, Image as ImageIcon, FileText } from "lucide-react";
+import React, { useEffect, useRef } from "react";
+import { RefreshCw, Bookmark, Clock, Share2, MoreHorizontal, Image as ImageIcon, FileText, Loader2 } from "lucide-react";
 import CategoryNav from "./CategoryNav";
 import HeroStory from "./HeroStory";
 import { downloadNativeImage, downloadNativePDF } from "../utils/download";
@@ -20,6 +20,9 @@ interface NewsItem {
 interface NewsFeedProps {
   newsItems: NewsItem[];
   isLoading: boolean;
+  isLoadingMore?: boolean;
+  hasMore?: boolean;
+  onLoadMore?: () => void;
   hasError?: boolean;
   onArticleClick: (article: NewsItem) => void;
   onRefresh: () => void;
@@ -27,7 +30,24 @@ interface NewsFeedProps {
   onCategoryChange: (category: string) => void;
 }
 
-export default function NewsFeed({ newsItems, isLoading, hasError, onArticleClick, onRefresh, activeCategory, onCategoryChange }: NewsFeedProps) {
+export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, hasMore = false, onLoadMore, hasError, onArticleClick, onRefresh, activeCategory, onCategoryChange }: NewsFeedProps) {
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!onLoadMore || !hasMore || isLoading || isLoadingMore) return;
+    const node = sentinelRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          onLoadMore();
+        }
+      },
+      { rootMargin: '500px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [onLoadMore, hasMore, isLoading, isLoadingMore]);
   const formatTime = (dateString: string) => {
     if (dateString === 'RECENT') return 'Just now';
     const d = new Date(dateString);
@@ -127,11 +147,11 @@ export default function NewsFeed({ newsItems, isLoading, hasError, onArticleClic
             <div>
               <h3 className="text-xl font-bold text-white mb-6 border-b border-white/10 pb-4">Latest News</h3>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {latestNews.map((item, idx) => {
-                  const cardImageSrc = item.image || (item.link && idx < 6 ? `/api/og-image?url=${encodeURIComponent(item.link)}` : '');
+                {latestNews.map((item) => {
+                  const cardImageSrc = item.image || (item.link ? `/api/og-image?url=${encodeURIComponent(item.link)}` : '');
                   return (
                   <article 
-                    key={item.id}
+                    key={item.link || `${item.id}-${item.title}`}
                     onClick={() => onArticleClick(item)}
                     className="bg-[#1a1a1a] rounded-3xl overflow-hidden shadow-lg border border-white/5 hover:border-white/20 transition-all duration-300 cursor-pointer flex flex-col group h-full"
                   >
@@ -220,6 +240,30 @@ export default function NewsFeed({ newsItems, isLoading, hasError, onArticleClic
                   </article>
                   );
                 })}
+              </div>
+
+              {/* Infinite scroll sentinel & manual Load More button */}
+              <div ref={sentinelRef} className="mt-10 flex flex-col items-center justify-center gap-3 pb-4">
+                {onLoadMore && (hasMore || isLoadingMore) && (
+                  <button
+                    type="button"
+                    onClick={onLoadMore}
+                    disabled={isLoadingMore}
+                    className="px-7 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-800/60 text-white font-bold rounded-full transition-colors flex items-center gap-2 shadow-lg shadow-blue-600/20 cursor-pointer"
+                  >
+                    {isLoadingMore ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Loading More Articles...</span>
+                      </>
+                    ) : (
+                      <span>Load More Articles</span>
+                    )}
+                  </button>
+                )}
+                <p className="text-xs text-gray-500">
+                  Showing {filteredNews.length} articles{hasMore ? ' · Scroll for more' : ''}
+                </p>
               </div>
             </div>
           </div>

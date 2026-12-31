@@ -88,6 +88,9 @@ export default function App() {
   );
   const inFlightCategoryRef = useRef<string | null>(null);
   const [newsError, setNewsError] = useState(false);
+  const [isLoadingMoreNews, setIsLoadingMoreNews] = useState(false);
+  const [hasMoreNews, setHasMoreNews] = useState(true);
+  const loadingMoreRef = useRef(false);
 
   const [showDeferredWidgets, setShowDeferredWidgets] = useState(false);
   const [hasDriveJobs, setHasDriveJobs] = useState(() => {
@@ -211,8 +214,9 @@ export default function App() {
       setNewsItems([]);
     }
     setNewsError(false);
+    setHasMoreNews(true);
 
-    const requestUrl = `/api/news?category=${encodeURIComponent(category)}${forceRefresh ? '&refresh=1' : ''}`;
+    const requestUrl = `/api/news?category=${encodeURIComponent(category)}&offset=0&limit=36${forceRefresh ? '&refresh=1' : ''}`;
     let lastError: unknown = null;
 
     try {
@@ -230,6 +234,7 @@ export default function App() {
             cachedNewsRef.current[category] = data;
             writeCachedNewsToStorage(category, data);
             setNewsItems(data);
+            setHasMoreNews(response.headers.get('X-Has-More') !== 'false');
             setNewsError(false);
             return;
           }
@@ -259,6 +264,42 @@ export default function App() {
       }
     }
   }, []);
+
+  const loadMoreNews = useCallback(async () => {
+    if (loadingMoreRef.current || !hasMoreNews || isLoadingNews) return;
+    loadingMoreRef.current = true;
+    setIsLoadingMoreNews(true);
+    const cat = activeCategory;
+    const offset = newsItems.length;
+    try {
+      const res = await fetch(
+        `/api/news?category=${encodeURIComponent(cat)}&offset=${offset}&limit=24&expand=1`
+      );
+      if (!res.ok) throw new Error(`Load more HTTP ${res.status}`);
+      const batch = await res.json();
+      const serverHasMore = res.headers.get('X-Has-More') !== 'false';
+      if (Array.isArray(batch) && batch.length > 0) {
+        setNewsItems((prev) => {
+          const seen = new Set(prev.map((x) => (x.link || x.title || '').toLowerCase()));
+          const additions = batch.filter((x) => {
+            const key = (x.link || x.title || '').toLowerCase();
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+          const merged = [...prev, ...additions];
+          cachedNewsRef.current[cat] = merged;
+          return merged;
+        });
+      }
+      setHasMoreNews(serverHasMore || (Array.isArray(batch) && batch.length > 0));
+    } catch (err) {
+      console.warn('Unable to load more articles right now:', err);
+    } finally {
+      loadingMoreRef.current = false;
+      setIsLoadingMoreNews(false);
+    }
+  }, [activeCategory, hasMoreNews, isLoadingNews, newsItems.length]);
 
   useEffect(() => {
     fetchRealtimeNews(activeCategory, false);
@@ -308,6 +349,9 @@ export default function App() {
           <NewsFeed 
             newsItems={newsItems} 
             isLoading={isLoadingNews} 
+            isLoadingMore={isLoadingMoreNews}
+            hasMore={hasMoreNews}
+            onLoadMore={loadMoreNews}
             hasError={newsError} 
             onArticleClick={handleArticleClick} 
             onRefresh={() => fetchRealtimeNews(activeCategory, true)} 
@@ -327,6 +371,9 @@ export default function App() {
           <NewsFeed 
             newsItems={newsItems} 
             isLoading={isLoadingNews} 
+            isLoadingMore={isLoadingMoreNews}
+            hasMore={hasMoreNews}
+            onLoadMore={loadMoreNews}
             hasError={newsError} 
             onArticleClick={handleArticleClick} 
             onRefresh={() => fetchRealtimeNews(activeCategory, true)} 
@@ -340,6 +387,9 @@ export default function App() {
           <NewsFeed 
             newsItems={newsItems} 
             isLoading={isLoadingNews} 
+            isLoadingMore={isLoadingMoreNews}
+            hasMore={hasMoreNews}
+            onLoadMore={loadMoreNews}
             hasError={newsError} 
             onArticleClick={handleArticleClick} 
             onRefresh={() => fetchRealtimeNews(activeCategory, true)} 

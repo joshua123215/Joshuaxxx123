@@ -199,7 +199,7 @@ export default function ArticleView({
         {/* Article Body */}
         <div className="prose prose-invert prose-lg max-w-none">
           <p className="text-gray-300 leading-relaxed text-xl mb-8">
-            {article.summary}
+            {article.summary?.trim() || `${article.title} — Tap below to read the complete report from ${article.source}.`}
           </p>
             {/* Full Article Link Box */}
             <div className="bg-[#1a1a1a] p-6 rounded-2xl border border-white/5 text-center mt-12 shadow-lg">
@@ -207,7 +207,7 @@ export default function ArticleView({
               <p className="text-gray-400 mb-6">
                 This is a summary provided by GlobalNews. Read the complete article on the original source website.
               </p>
-              {article.link ? (
+              {article.link && /^https?:\/\//i.test(article.link) ? (
                 <a 
                   href={article.link} 
                   target="_blank" 
