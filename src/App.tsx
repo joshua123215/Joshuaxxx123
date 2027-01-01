@@ -90,7 +90,12 @@ export default function App() {
   const [newsError, setNewsError] = useState(false);
   const [isLoadingMoreNews, setIsLoadingMoreNews] = useState(false);
   const [hasMoreNews, setHasMoreNews] = useState(true);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const loadingMoreRef = useRef(false);
+  const autoScrollPausedRef = useRef(false);
+  const serverOffsetRef = useRef<Record<string, number>>(
+    initialCache?.items ? { [activeCategory]: initialCache.items.length } : {}
+  );
 
   const [showDeferredWidgets, setShowDeferredWidgets] = useState(false);
   const [hasDriveJobs, setHasDriveJobs] = useState(() => {
@@ -199,8 +204,13 @@ export default function App() {
 
     if (instantItems && instantItems.length > 0) {
       cachedNewsRef.current[category] = instantItems;
+      if (serverOffsetRef.current[category] == null) {
+        serverOffsetRef.current[category] = instantItems.length;
+      }
       setNewsItems(instantItems);
       setNewsError(false);
+      setLoadMoreError(null);
+      autoScrollPausedRef.current = false;
       setIsLoadingNews(false);
       if (!forceRefresh && memCached?.length) {
         return;
@@ -214,6 +224,8 @@ export default function App() {
       setNewsItems([]);
     }
     setNewsError(false);
+    setLoadMoreError(null);
+    autoScrollPausedRef.current = false;
     setHasMoreNews(true);
 
     const requestUrl = `/api/news?category=${encodeURIComponent(category)}&offset=0&limit=36${forceRefresh ? '&refresh=1' : ''}`;
@@ -232,9 +244,13 @@ export default function App() {
           const data = await response.json();
           if (Array.isArray(data) && data.length > 0) {
             cachedNewsRef.current[category] = data;
+            const nextOffsetHeader = parseInt(response.headers.get('X-Next-Offset') || '', 10);
+            serverOffsetRef.current[category] = Number.isFinite(nextOffsetHeader) ? nextOffsetHeader : data.length;
             writeCachedNewsToStorage(category, data);
             setNewsItems(data);
             setHasMoreNews(response.headers.get('X-Has-More') !== 'false');
+            setLoadMoreError(null);
+            autoScrollPausedRef.current = false;
             setNewsError(false);
             return;
           }
@@ -265,41 +281,71 @@ export default function App() {
     }
   }, []);
 
-  const loadMoreNews = useCallback(async () => {
+  const loadMoreNews = useCallback(async (manual = false) => {
+    if (!manual && autoScrollPausedRef.current) return;
     if (loadingMoreRef.current || !hasMoreNews || isLoadingNews) return;
+    if (manual) {
+      setLoadMoreError(null);
+      autoScrollPausedRef.current = false;
+    }
     loadingMoreRef.current = true;
     setIsLoadingMoreNews(true);
     const cat = activeCategory;
-    const offset = newsItems.length;
+    const currentList = cachedNewsRef.current[cat] || newsItems;
+    const offset = serverOffsetRef.current[cat] ?? currentList.length;
     try {
       const res = await fetch(
         `/api/news?category=${encodeURIComponent(cat)}&offset=${offset}&limit=24&expand=1`
       );
+      if (res.status === 429) {
+        autoScrollPausedRef.current = true;
+        setLoadMoreError('Please wait a moment before loading more articles.');
+        return;
+      }
       if (!res.ok) throw new Error(`Load more HTTP ${res.status}`);
       const batch = await res.json();
       const serverHasMore = res.headers.get('X-Has-More') !== 'false';
+      const nextOffsetHeader = parseInt(res.headers.get('X-Next-Offset') || '', 10);
+      const batchLen = Array.isArray(batch) ? batch.length : 0;
+      serverOffsetRef.current[cat] = Number.isFinite(nextOffsetHeader) ? nextOffsetHeader : offset + batchLen;
+
+      let addedCount = 0;
       if (Array.isArray(batch) && batch.length > 0) {
-        setNewsItems((prev) => {
-          const seen = new Set(prev.map((x) => (x.link || x.title || '').toLowerCase()));
-          const additions = batch.filter((x) => {
-            const key = (x.link || x.title || '').toLowerCase();
-            if (!key || seen.has(key)) return false;
-            seen.add(key);
-            return true;
-          });
-          const merged = [...prev, ...additions];
-          cachedNewsRef.current[cat] = merged;
-          return merged;
+        const seen = new Set(currentList.map((x) => (x.link || x.title || '').toLowerCase()));
+        const additions = batch.filter((x) => {
+          const key = (x.link || x.title || '').toLowerCase();
+          if (!key || seen.has(key)) return false;
+          seen.add(key);
+          return true;
         });
+        addedCount = additions.length;
+        if (additions.length > 0) {
+          const merged = [...currentList, ...additions];
+          cachedNewsRef.current[cat] = merged;
+          setNewsItems(merged);
+          setLoadMoreError(null);
+          autoScrollPausedRef.current = false;
+        }
       }
-      setHasMoreNews(serverHasMore || (Array.isArray(batch) && batch.length > 0));
+
+      if (!serverHasMore) {
+        setHasMoreNews(false);
+        autoScrollPausedRef.current = true;
+      } else if (addedCount === 0) {
+        // Pause auto-scroll to prevent blinking retry loops if upstream returned only duplicates
+        autoScrollPausedRef.current = true;
+      }
     } catch (err) {
       console.warn('Unable to load more articles right now:', err);
+      autoScrollPausedRef.current = true;
+      setLoadMoreError('Could not load more articles right now. Tap to try again.');
     } finally {
-      loadingMoreRef.current = false;
       setIsLoadingMoreNews(false);
+      setTimeout(() => {
+        loadingMoreRef.current = false;
+      }, 450);
     }
-  }, [activeCategory, hasMoreNews, isLoadingNews, newsItems.length]);
+  }, [activeCategory, hasMoreNews, isLoadingNews, newsItems]);
 
   useEffect(() => {
     fetchRealtimeNews(activeCategory, false);
@@ -352,6 +398,7 @@ export default function App() {
             isLoadingMore={isLoadingMoreNews}
             hasMore={hasMoreNews}
             onLoadMore={loadMoreNews}
+            loadMoreError={loadMoreError}
             hasError={newsError} 
             onArticleClick={handleArticleClick} 
             onRefresh={() => fetchRealtimeNews(activeCategory, true)} 
@@ -374,6 +421,7 @@ export default function App() {
             isLoadingMore={isLoadingMoreNews}
             hasMore={hasMoreNews}
             onLoadMore={loadMoreNews}
+            loadMoreError={loadMoreError}
             hasError={newsError} 
             onArticleClick={handleArticleClick} 
             onRefresh={() => fetchRealtimeNews(activeCategory, true)} 
@@ -390,6 +438,7 @@ export default function App() {
             isLoadingMore={isLoadingMoreNews}
             hasMore={hasMoreNews}
             onLoadMore={loadMoreNews}
+            loadMoreError={loadMoreError}
             hasError={newsError} 
             onArticleClick={handleArticleClick} 
             onRefresh={() => fetchRealtimeNews(activeCategory, true)} 

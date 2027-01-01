@@ -22,7 +22,8 @@ interface NewsFeedProps {
   isLoading: boolean;
   isLoadingMore?: boolean;
   hasMore?: boolean;
-  onLoadMore?: () => void;
+  onLoadMore?: (manual?: boolean) => void;
+  loadMoreError?: string | null;
   hasError?: boolean;
   onArticleClick: (article: NewsItem) => void;
   onRefresh: () => void;
@@ -30,24 +31,35 @@ interface NewsFeedProps {
   onCategoryChange: (category: string) => void;
 }
 
-export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, hasMore = false, onLoadMore, hasError, onArticleClick, onRefresh, activeCategory, onCategoryChange }: NewsFeedProps) {
+export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, hasMore = false, onLoadMore, loadMoreError = null, hasError, onArticleClick, onRefresh, activeCategory, onCategoryChange }: NewsFeedProps) {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const autoTriggeredCountRef = useRef<number>(-1);
+  const lastCategoryRef = useRef<string>(activeCategory);
 
   useEffect(() => {
-    if (!onLoadMore || !hasMore || isLoading || isLoadingMore) return;
+    if (lastCategoryRef.current !== activeCategory) {
+      lastCategoryRef.current = activeCategory;
+      autoTriggeredCountRef.current = -1;
+    }
+  }, [activeCategory]);
+
+  useEffect(() => {
+    if (!onLoadMore || !hasMore || isLoading || isLoadingMore || loadMoreError) return;
     const node = sentinelRef.current;
     if (!node) return;
+    const currentCount = newsItems.length;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0]?.isIntersecting) {
-          onLoadMore();
+        if (entries[0]?.isIntersecting && autoTriggeredCountRef.current !== currentCount) {
+          autoTriggeredCountRef.current = currentCount;
+          onLoadMore(false);
         }
       },
-      { rootMargin: '500px' }
+      { rootMargin: '300px' }
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [onLoadMore, hasMore, isLoading, isLoadingMore]);
+  }, [onLoadMore, hasMore, isLoading, isLoadingMore, loadMoreError, newsItems.length]);
   const formatTime = (dateString: string) => {
     if (dateString === 'RECENT') return 'Just now';
     const d = new Date(dateString);
@@ -148,7 +160,8 @@ export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, 
               <h3 className="text-xl font-bold text-white mb-6 border-b border-white/10 pb-4">Latest News</h3>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                 {latestNews.map((item) => {
-                  const cardImageSrc = item.image || (item.link ? `/api/og-image?url=${encodeURIComponent(item.link)}` : '');
+                  const isGoogleNewsRedirect = Boolean(item.link && /^https?:\/\/news\.google\.com\/rss\/articles\//i.test(item.link));
+                  const cardImageSrc = item.image || (item.link && !isGoogleNewsRedirect ? `/api/og-image?url=${encodeURIComponent(item.link)}` : '');
                   return (
                   <article 
                     key={item.link || `${item.id}-${item.title}`}
@@ -244,10 +257,13 @@ export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, 
 
               {/* Infinite scroll sentinel & manual Load More button */}
               <div ref={sentinelRef} className="mt-10 flex flex-col items-center justify-center gap-3 pb-4">
+                {loadMoreError && (
+                  <p className="text-xs text-amber-400 text-center">{loadMoreError}</p>
+                )}
                 {onLoadMore && (hasMore || isLoadingMore) && (
                   <button
                     type="button"
-                    onClick={onLoadMore}
+                    onClick={() => onLoadMore(true)}
                     disabled={isLoadingMore}
                     className="px-7 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-800/60 text-white font-bold rounded-full transition-colors flex items-center gap-2 shadow-lg shadow-blue-600/20 cursor-pointer"
                   >
@@ -257,12 +273,12 @@ export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, 
                         <span>Loading More Articles...</span>
                       </>
                     ) : (
-                      <span>Load More Articles</span>
+                      <span>{loadMoreError ? 'Try Again' : 'Load More Articles'}</span>
                     )}
                   </button>
                 )}
                 <p className="text-xs text-gray-500">
-                  Showing {filteredNews.length} articles{hasMore ? ' · Scroll for more' : ''}
+                  Showing {filteredNews.length} articles{hasMore ? ' · Scroll for more' : ' · You are all caught up'}
                 </p>
               </div>
             </div>

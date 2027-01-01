@@ -2403,22 +2403,57 @@ function schedulePersistNewsArchive() {
 
 loadNewsArchiveFromDisk();
 
-function mergeArchiveItems(category: string, incoming: any[], updateFetchedAt = false): any[] {
+function mergeArchiveItems(
+  category: string,
+  incoming: any[],
+  updateFetchedAt = false,
+  mode: "sort-newest" | "append-stable" = "sort-newest"
+): { items: any[]; addedCount: number } {
   const existing = newsCache.get(category)?.items || [];
-  const merged = [...incoming, ...existing].filter(
+  const validIncoming = incoming.filter(
     (item) => item && item.title && /^https?:\/\//i.test(String(item.link || ""))
   );
-  const seen = new Set<string>();
-  const unique: any[] = [];
-  for (const item of merged) {
-    const key = String(item.link || item.title).trim().toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      unique.push(item);
+
+  let finalList: any[];
+  let addedCount = 0;
+
+  if (mode === "append-stable" && existing.length > 0) {
+    const seen = new Set<string>(
+      existing.map((item) => String(item.link || item.title).trim().toLowerCase())
+    );
+    const additions: any[] = [];
+    for (const item of validIncoming) {
+      const key = String(item.link || item.title).trim().toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        additions.push(item);
+      }
     }
+    additions.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    addedCount = additions.length;
+    finalList = [...existing, ...additions];
+  } else {
+    const existingKeys = new Set<string>(
+      existing.map((item) => String(item.link || item.title).trim().toLowerCase())
+    );
+    const merged = [...validIncoming, ...existing].filter(
+      (item) => item && item.title && /^https?:\/\//i.test(String(item.link || ""))
+    );
+    const seen = new Set<string>();
+    const unique: any[] = [];
+    for (const item of merged) {
+      const key = String(item.link || item.title).trim().toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(item);
+        if (!existingKeys.has(key)) addedCount++;
+      }
+    }
+    unique.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    finalList = unique;
   }
-  unique.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-  const capped = unique.slice(0, MAX_ARCHIVE_PER_CATEGORY).map((item, idx) => ({
+
+  const capped = finalList.slice(0, MAX_ARCHIVE_PER_CATEGORY).map((item, idx) => ({
     ...item,
     id: idx + 1,
     isTopStory: category === "Top Stories" ? idx < 5 : idx < 3,
@@ -2428,7 +2463,7 @@ function mergeArchiveItems(category: string, incoming: any[], updateFetchedAt = 
     fetchedAt: updateFetchedAt ? Date.now() : (newsCache.get(category)?.fetchedAt || 0),
   });
   schedulePersistNewsArchive();
-  return capped;
+  return { items: capped, addedCount };
 }
 
 function cleanSummaryText(raw: string, maxLen = 260): string {
@@ -2444,54 +2479,80 @@ function cleanSummaryText(raw: string, maxLen = 260): string {
   return plain.slice(0, maxLen).trimEnd() + "...";
 }
 
-async function expandCategoryNewsArchive(category: string): Promise<any[]> {
+async function expandCategoryNewsArchive(
+  category: string
+): Promise<{ items: any[]; addedCount: number; hasMoreQueries: boolean }> {
   const queries = EXPANDED_CATEGORY_QUERIES[category] || EXPANDED_CATEGORY_QUERIES["Top Stories"];
-  const cursor = expansionCursorMap.get(category) ?? 0;
-  const query = queries[cursor % queries.length];
-  expansionCursorMap.set(category, cursor + 1);
-
+  let totalAdded = 0;
+  const maxAttempts = Math.min(2, queries.length);
   const isGhana = category === "Ghana";
-  const feedUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${isGhana ? "en-GH" : "en-US"}&gl=${isGhana ? "GH" : "US"}&ceid=${isGhana ? "GH:en" : "US:en"}`;
 
-  try {
-    const feed: any = await Promise.race([
-      parser.parseURL(feedUrl),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Expansion timeout")), 6500)),
-    ]);
-    const items = (feed.items || []).map((item: any) => {
-      const rawTitle = String(item.title || "").trim();
-      let source = typeof item.source === "string" ? item.source : (item.source?._ || "");
-      let cleanTitle = rawTitle;
-      if (!source && rawTitle.includes(" - ")) {
-        const parts = rawTitle.split(" - ");
-        source = parts.pop() || "GlobalNews";
-        cleanTitle = parts.join(" - ").trim() || rawTitle;
-      }
-      source = String(source || "GlobalNews").trim();
-      const pubTime = item.pubDate ? new Date(item.pubDate) : null;
-      const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
-      const summary = cleanSummaryText(item.contentSnippet || item.content || "", 260);
-      return {
-        source,
-        time: pubTime && !isNaN(pubTime.getTime()) ? pubTime.toISOString() : "RECENT",
-        timestamp,
-        title: cleanTitle,
-        summary: summary && summary.toLowerCase() !== cleanTitle.toLowerCase()
-          ? summary
-          : `${cleanTitle} — Read the full report from ${source}.`,
-        likes: 0,
-        comments: 0,
-        image: null,
-        link: typeof item.link === "string" ? item.link.trim() : "",
-      };
-    });
-    if (items.length > 0) {
-      return mergeArchiveItems(category, items, false);
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const cursor = expansionCursorMap.get(category) ?? 0;
+    if (cursor >= queries.length) {
+      break;
     }
-  } catch (err: any) {
-    console.warn(`[NewsArchive] Expansion warning for ${category}:`, err?.message || err);
+    const query = queries[cursor];
+    expansionCursorMap.set(category, cursor + 1);
+
+    const feedUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${isGhana ? "en-GH" : "en-US"}&gl=${isGhana ? "GH" : "US"}&ceid=${isGhana ? "GH:en" : "US:en"}`;
+
+    try {
+      const feed: any = await Promise.race([
+        parser.parseURL(feedUrl),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Expansion timeout")), 6500)),
+      ]);
+      const items = (feed.items || []).map((item: any) => {
+        const rawTitle = String(item.title || "").trim();
+        let source = typeof item.source === "string" ? item.source : (item.source?._ || "");
+        let cleanTitle = rawTitle;
+        if (!source && rawTitle.includes(" - ")) {
+          const parts = rawTitle.split(" - ");
+          source = parts.pop() || "GlobalNews";
+          cleanTitle = parts.join(" - ").trim() || rawTitle;
+        }
+        source = String(source || "GlobalNews").trim();
+        const pubTime = item.pubDate ? new Date(item.pubDate) : null;
+        const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
+        const summary = cleanSummaryText(item.contentSnippet || item.content || "", 260);
+        return {
+          source,
+          time: pubTime && !isNaN(pubTime.getTime()) ? pubTime.toISOString() : "RECENT",
+          timestamp,
+          title: cleanTitle,
+          summary: summary && summary.toLowerCase() !== cleanTitle.toLowerCase()
+            ? summary
+            : `${cleanTitle} — Read the full report from ${source}.`,
+          likes: 0,
+          comments: 0,
+          image: null,
+          link: typeof item.link === "string" ? item.link.trim() : "",
+        };
+      });
+      if (items.length > 0) {
+        const merged = mergeArchiveItems(category, items, false, "append-stable");
+        totalAdded += merged.addedCount;
+        if (merged.addedCount > 0) {
+          const nextCursor = expansionCursorMap.get(category) ?? 0;
+          return {
+            items: merged.items,
+            addedCount: totalAdded,
+            hasMoreQueries: nextCursor < queries.length && merged.items.length < MAX_ARCHIVE_PER_CATEGORY,
+          };
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[NewsArchive] Expansion warning for ${category}:`, err?.message || err);
+    }
   }
-  return newsCache.get(category)?.items || [];
+
+  const finalItems = newsCache.get(category)?.items || [];
+  const nextCursor = expansionCursorMap.get(category) ?? 0;
+  return {
+    items: finalItems,
+    addedCount: totalAdded,
+    hasMoreQueries: nextCursor < queries.length && finalItems.length < MAX_ARCHIVE_PER_CATEGORY,
+  };
 }
 
 async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
@@ -2557,13 +2618,13 @@ async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {
     const results = await Promise.all(feedPromises);
     const allItems = results.flat().filter((item) => item.title && /^https?:\/\//i.test(item.link));
     const finalItems = allItems.length > 0
-      ? mergeArchiveItems(category, allItems, true)
+      ? mergeArchiveItems(category, allItems, true, "sort-newest").items
       : (newsCache.get(category)?.items || []);
 
     if (finalItems.length > 0) {
       // Non-blocking warmup of og:image URLs for image-less cards (e.g., Al Jazeera)
       const missingLinks = finalItems
-        .filter((it) => !it.image && it.link)
+        .filter((it) => !it.image && it.link && !/^https?:\/\/news\.google\.com\/rss\/articles\//i.test(it.link))
         .slice(0, 16)
         .map((it) => it.link);
       if (missingLinks.length > 0) {
@@ -2599,13 +2660,22 @@ app.get("/api/news", async (req, res) => {
     const offset = Math.max(0, Math.min(2000, parseInt(String(req.query.offset || "0"), 10) || 0));
     const limit = Math.max(6, Math.min(100, parseInt(String(req.query.limit || "36"), 10) || 36));
 
-    const sendSlice = (items: any[], cacheState: string, maxAge = 120) => {
+    if (forceRefresh) {
+      expansionCursorMap.set(category, 0);
+    }
+
+    const sendSlice = (items: any[], cacheState: string, maxAge = 120, addedCount = 0) => {
       const sliced = items.slice(offset, offset + limit);
-      const hasMore = offset + limit < items.length || (expansionCursorMap.get(category) ?? 0) < (EXPANDED_CATEGORY_QUERIES[category]?.length || 5);
+      const nextOffset = offset + sliced.length;
+      const queryCount = EXPANDED_CATEGORY_QUERIES[category]?.length || 5;
+      const canExpandMore = (expansionCursorMap.get(category) ?? 0) < queryCount && items.length < MAX_ARCHIVE_PER_CATEGORY;
+      const hasMore = nextOffset < items.length || canExpandMore;
       res.setHeader("Cache-Control", `public, max-age=${maxAge}, stale-while-revalidate=600`);
       res.setHeader("X-News-Cache", cacheState);
       res.setHeader("X-Total-Articles", String(items.length));
       res.setHeader("X-Offset", String(offset));
+      res.setHeader("X-Next-Offset", String(nextOffset));
+      res.setHeader("X-Added-Count", String(addedCount));
       res.setHeader("X-Limit", String(limit));
       res.setHeader("X-Has-More", String(hasMore));
       recordNewsDelivery(category, sliced.length);
@@ -2618,7 +2688,7 @@ app.get("/api/news", async (req, res) => {
     // Expand archive dynamically when user scrolls past the currently cached items
     if (expandRequested && cached && offset + limit > cached.items.length) {
       const expanded = await expandCategoryNewsArchive(category);
-      return sendSlice(expanded, "EXPANDED", 60);
+      return sendSlice(expanded.items, "EXPANDED", 60, expanded.addedCount);
     }
 
     // 1. Fresh cache hit -> respond immediately
@@ -2634,11 +2704,14 @@ app.get("/api/news", async (req, res) => {
 
     // 3. Cold miss or explicit refresh -> fetch upstream (deduplicated)
     let freshItems = await fetchCategoryNewsFromFeeds(category);
+    let expandedAdded = 0;
     if (expandRequested && offset + limit > freshItems.length) {
-      freshItems = await expandCategoryNewsArchive(category);
+      const expanded = await expandCategoryNewsArchive(category);
+      freshItems = expanded.items;
+      expandedAdded = expanded.addedCount;
     }
     if (freshItems.length > 0) {
-      return sendSlice(freshItems, "MISS", 120);
+      return sendSlice(freshItems, "MISS", 120, expandedAdded);
     }
 
     // 4. Upstream failed completely -> serve stale cache if available
