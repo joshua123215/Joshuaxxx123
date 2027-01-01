@@ -31,6 +31,124 @@ interface NewsFeedProps {
   onCategoryChange: (category: string) => void;
 }
 
+function formatArticleTime(dateString: string) {
+  if (dateString === 'RECENT') return 'Just now';
+  const d = new Date(dateString);
+  if (isNaN(d.getTime())) return dateString;
+  const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000));
+  if (diff === 0) return 'Just now';
+  if (diff < 60) return `${diff} min ago`;
+  const hours = Math.floor(diff / 60);
+  if (hours < 24) return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+const NewsCard = React.memo(function NewsCard({
+  item,
+  onArticleClick,
+}: {
+  item: NewsItem;
+  onArticleClick: (article: NewsItem) => void;
+}) {
+  const isGoogleNewsRedirect = Boolean(
+    item.link && /^https?:\/\/news\.google\.com\/rss\/articles\//i.test(item.link)
+  );
+  const cardImageSrc =
+    item.image || (item.link && !isGoogleNewsRedirect ? `/api/og-image?url=${encodeURIComponent(item.link)}` : '');
+
+  return (
+    <article
+      onClick={() => onArticleClick(item)}
+      className="bg-[#1a1a1a] rounded-3xl overflow-hidden shadow-lg border border-white/5 hover:border-white/20 transition-colors duration-200 cursor-pointer flex flex-col group h-full [content-visibility:auto] [contain-intrinsic-size:380px]"
+    >
+      <div className="relative h-56 overflow-hidden bg-gradient-to-br from-gray-800 to-[#0a0a0a]">
+        <div className="absolute inset-0 flex items-center justify-center">
+          <svg className="w-14 h-14 text-white/10" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9a2 2 0 00-2-2h-2m-4-3H9M7 16h6M7 8h6v4H7V8z"></path>
+          </svg>
+        </div>
+        {cardImageSrc && (
+          <img
+            src={cardImageSrc}
+            alt={item.title}
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="relative z-[1] w-full h-full object-cover"
+            onError={(e) => { e.currentTarget.style.display = 'none'; }}
+          />
+        )}
+        <div className="absolute top-4 left-4 z-10">
+          <span className="px-3 py-1 bg-black/75 text-white text-[10px] font-bold rounded-full uppercase tracking-wider">
+            {item.source}
+          </span>
+        </div>
+      </div>
+      <div className="p-6 flex flex-col flex-1">
+        <div className="flex items-center gap-2 text-gray-400 text-xs mb-3 font-medium">
+          <Clock className="w-4 h-4 text-blue-500" />
+          <time>{formatArticleTime(item.time)}</time>
+          <span className="w-1 h-1 bg-gray-600 rounded-full mx-1"></span>
+          <span>3 min read</span>
+        </div>
+        <h3 className="text-xl font-bold text-white mb-4 leading-snug group-hover:text-blue-400 transition-colors line-clamp-3">
+          {item.title}
+        </h3>
+        <div className="mt-auto pt-5 border-t border-white/5 flex items-center justify-between">
+          <div className="flex gap-3">
+            <button
+              onClick={(e) => { e.stopPropagation(); }}
+              className="text-gray-500 hover:text-white transition-colors"
+            >
+              <Share2 className="w-5 h-5" />
+            </button>
+            <button
+              onClick={(e) => { e.stopPropagation(); }}
+              className="text-gray-500 hover:text-white transition-colors"
+            >
+              <Bookmark className="w-5 h-5" />
+            </button>
+          </div>
+          <div className="flex gap-2">
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                downloadNativeImage({
+                  imageUrl: item.image || "",
+                  source: item.source,
+                  time: item.time,
+                  title: item.title,
+                  snippet: item.summary
+                }, `news-${item.id}`);
+              }}
+              className="p-1.5 text-gray-500 hover:text-white hover:bg-white/10 rounded-full transition-colors"
+              title="Download Image"
+            >
+              <ImageIcon className="w-5 h-5" />
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                downloadNativePDF({
+                  imageUrl: item.image || "",
+                  source: item.source,
+                  time: item.time,
+                  title: item.title,
+                  snippet: item.summary
+                }, `news-${item.id}`);
+              }}
+              className="p-1.5 text-gray-500 hover:text-white hover:bg-white/10 rounded-full transition-colors"
+              title="Download PDF"
+            >
+              <FileText className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </article>
+  );
+});
+
 export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, hasMore = false, onLoadMore, loadMoreError = null, hasError, onArticleClick, onRefresh, activeCategory, onCategoryChange }: NewsFeedProps) {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const autoTriggeredCountRef = useRef<number>(-1);
@@ -55,22 +173,11 @@ export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, 
           onLoadMore(false);
         }
       },
-      { rootMargin: '300px' }
+      { rootMargin: '250px' }
     );
     observer.observe(node);
     return () => observer.disconnect();
   }, [onLoadMore, hasMore, isLoading, isLoadingMore, loadMoreError, newsItems.length]);
-  const formatTime = (dateString: string) => {
-    if (dateString === 'RECENT') return 'Just now';
-    const d = new Date(dateString);
-    if (isNaN(d.getTime())) return dateString;
-    const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000));
-    if (diff === 0) return 'Just now';
-    if (diff < 60) return `${diff} min ago`;
-    const hours = Math.floor(diff / 60);
-    if (hours < 24) return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-  };
   const filteredNews = newsItems;
 
   const heroStory = filteredNews.length > 0 ? filteredNews[0] : null;
@@ -159,100 +266,13 @@ export default function NewsFeed({ newsItems, isLoading, isLoadingMore = false, 
             <div>
               <h3 className="text-xl font-bold text-white mb-6 border-b border-white/10 pb-4">Latest News</h3>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {latestNews.map((item) => {
-                  const isGoogleNewsRedirect = Boolean(item.link && /^https?:\/\/news\.google\.com\/rss\/articles\//i.test(item.link));
-                  const cardImageSrc = item.image || (item.link && !isGoogleNewsRedirect ? `/api/og-image?url=${encodeURIComponent(item.link)}` : '');
-                  return (
-                  <article 
+                {latestNews.map((item) => (
+                  <NewsCard
                     key={item.link || `${item.id}-${item.title}`}
-                    onClick={() => onArticleClick(item)}
-                    className="bg-[#1a1a1a] rounded-3xl overflow-hidden shadow-lg border border-white/5 hover:border-white/20 transition-all duration-300 cursor-pointer flex flex-col group h-full"
-                  >
-                    <div className="relative h-56 overflow-hidden bg-gradient-to-br from-gray-800 to-[#0a0a0a]">
-                      <div className="absolute inset-0 flex items-center justify-center">
-                        <svg className="w-14 h-14 text-white/10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9a2 2 0 00-2-2h-2m-4-3H9M7 16h6M7 8h6v4H7V8z"></path></svg>
-                      </div>
-                      {cardImageSrc && (
-                        <img
-                          src={cardImageSrc}
-                          alt={item.title}
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                          className="relative z-[1] w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
-                          onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                        />
-                      )}
-                      <div className="absolute top-4 left-4 z-10">
-                        <span className="px-3 py-1 bg-black/60 backdrop-blur-md text-white text-[10px] font-bold rounded-full uppercase tracking-wider">
-                          {item.source}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="p-6 flex flex-col flex-1">
-                      <div className="flex items-center gap-2 text-gray-400 text-xs mb-3 font-medium">
-                        <Clock className="w-4 h-4 text-blue-500" />
-                        <time>{formatTime(item.time)}</time>
-                        <span className="w-1 h-1 bg-gray-600 rounded-full mx-1"></span>
-                        <span>3 min read</span>
-                      </div>
-                      <h3 className="text-xl font-bold text-white mb-4 leading-snug group-hover:text-blue-400 transition-colors line-clamp-3">
-                        {item.title}
-                      </h3>
-                      <div className="mt-auto pt-5 border-t border-white/5 flex items-center justify-between">
-                        <div className="flex gap-3">
-                          <button 
-                            onClick={(e) => { e.stopPropagation(); }}
-                            className="text-gray-500 hover:text-white transition-colors"
-                          >
-                            <Share2 className="w-5 h-5" />
-                          </button>
-                          <button 
-                            onClick={(e) => { e.stopPropagation(); }}
-                            className="text-gray-500 hover:text-white transition-colors"
-                          >
-                            <Bookmark className="w-5 h-5" />
-                          </button>
-                        </div>
-                        <div className="flex gap-2">
-                          <button 
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              downloadNativeImage({
-                                imageUrl: item.image || "",
-                                source: item.source,
-                                time: item.time,
-                                title: item.title,
-                                snippet: item.summary
-                              }, `news-${item.id}`);
-                            }}
-                            className="p-1.5 text-gray-500 hover:text-white hover:bg-white/10 rounded-full transition-colors"
-                            title="Download Image"
-                          >
-                            <ImageIcon className="w-5 h-5" />
-                          </button>
-                          <button 
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              downloadNativePDF({
-                                imageUrl: item.image || "",
-                                source: item.source,
-                                time: item.time,
-                                title: item.title,
-                                snippet: item.summary
-                              }, `news-${item.id}`);
-                            }}
-                            className="p-1.5 text-gray-500 hover:text-white hover:bg-white/10 rounded-full transition-colors"
-                            title="Download PDF"
-                          >
-                            <FileText className="w-5 h-5" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </article>
-                  );
-                })}
+                    item={item}
+                    onArticleClick={onArticleClick}
+                  />
+                ))}
               </div>
 
               {/* Infinite scroll sentinel & manual Load More button */}

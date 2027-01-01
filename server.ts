@@ -2299,9 +2299,10 @@ app.get('/api/og-image', async (req, res) => {
 const NEWS_CACHE_FRESH_MS = 3 * 60 * 1000;
 const NEWS_CACHE_STALE_MS = 30 * 60 * 1000;
 const NEWS_ARCHIVE_FILE = path.resolve(process.cwd(), "data", "news_archive.json");
-const MAX_ARCHIVE_PER_CATEGORY = 1000;
+const MAX_ARCHIVE_PER_CATEGORY = 600;
 const newsCache = new Map<string, { items: any[]; fetchedAt: number }>();
 const inFlightNewsFetches = new Map<string, Promise<any[]>>();
+const inFlightNewsExpansions = new Map<string, Promise<{ items: any[]; addedCount: number; hasMoreQueries: boolean }>>();
 const expansionCursorMap = new Map<string, number>();
 
 const EXPANDED_CATEGORY_QUERIES: Record<string, string[]> = {
@@ -2385,20 +2386,26 @@ function loadNewsArchiveFromDisk() {
 }
 
 let archivePersistTimer: ReturnType<typeof setTimeout> | null = null;
+let archivePersistInFlight = false;
 function schedulePersistNewsArchive() {
-  if (archivePersistTimer) return;
-  archivePersistTimer = setTimeout(() => {
+  if (archivePersistTimer || archivePersistInFlight) return;
+  archivePersistTimer = setTimeout(async () => {
     archivePersistTimer = null;
+    archivePersistInFlight = true;
     try {
       const dir = path.dirname(NEWS_ARCHIVE_FILE);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      await fs.promises.mkdir(dir, { recursive: true });
       const dump: Record<string, any[]> = {};
       for (const [cat, entry] of newsCache.entries()) {
         dump[cat] = entry.items.slice(0, MAX_ARCHIVE_PER_CATEGORY);
       }
-      fs.writeFileSync(NEWS_ARCHIVE_FILE, JSON.stringify(dump), "utf-8");
-    } catch {}
-  }, 1500);
+      const tmpFile = `${NEWS_ARCHIVE_FILE}.tmp`;
+      await fs.promises.writeFile(tmpFile, JSON.stringify(dump), "utf-8");
+      await fs.promises.rename(tmpFile, NEWS_ARCHIVE_FILE);
+    } catch {} finally {
+      archivePersistInFlight = false;
+    }
+  }, 2500);
 }
 
 loadNewsArchiveFromDisk();
@@ -2482,77 +2489,96 @@ function cleanSummaryText(raw: string, maxLen = 260): string {
 async function expandCategoryNewsArchive(
   category: string
 ): Promise<{ items: any[]; addedCount: number; hasMoreQueries: boolean }> {
-  const queries = EXPANDED_CATEGORY_QUERIES[category] || EXPANDED_CATEGORY_QUERIES["Top Stories"];
-  let totalAdded = 0;
-  const maxAttempts = Math.min(2, queries.length);
-  const isGhana = category === "Ghana";
+  const existingJob = inFlightNewsExpansions.get(category);
+  if (existingJob) return existingJob;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const cursor = expansionCursorMap.get(category) ?? 0;
-    if (cursor >= queries.length) {
-      break;
-    }
-    const query = queries[cursor];
-    expansionCursorMap.set(category, cursor + 1);
+  const job = (async () => {
+    const queries = EXPANDED_CATEGORY_QUERIES[category] || EXPANDED_CATEGORY_QUERIES["Top Stories"];
+    let totalAdded = 0;
+    const maxAttempts = Math.min(2, queries.length);
+    const isGhana = category === "Ghana";
 
-    const feedUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${isGhana ? "en-GH" : "en-US"}&gl=${isGhana ? "GH" : "US"}&ceid=${isGhana ? "GH:en" : "US:en"}`;
-
-    try {
-      const feed: any = await Promise.race([
-        parser.parseURL(feedUrl),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Expansion timeout")), 6500)),
-      ]);
-      const items = (feed.items || []).map((item: any) => {
-        const rawTitle = String(item.title || "").trim();
-        let source = typeof item.source === "string" ? item.source : (item.source?._ || "");
-        let cleanTitle = rawTitle;
-        if (!source && rawTitle.includes(" - ")) {
-          const parts = rawTitle.split(" - ");
-          source = parts.pop() || "GlobalNews";
-          cleanTitle = parts.join(" - ").trim() || rawTitle;
-        }
-        source = String(source || "GlobalNews").trim();
-        const pubTime = item.pubDate ? new Date(item.pubDate) : null;
-        const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
-        const summary = cleanSummaryText(item.contentSnippet || item.content || "", 260);
-        return {
-          source,
-          time: pubTime && !isNaN(pubTime.getTime()) ? pubTime.toISOString() : "RECENT",
-          timestamp,
-          title: cleanTitle,
-          summary: summary && summary.toLowerCase() !== cleanTitle.toLowerCase()
-            ? summary
-            : `${cleanTitle} — Read the full report from ${source}.`,
-          likes: 0,
-          comments: 0,
-          image: null,
-          link: typeof item.link === "string" ? item.link.trim() : "",
-        };
-      });
-      if (items.length > 0) {
-        const merged = mergeArchiveItems(category, items, false, "append-stable");
-        totalAdded += merged.addedCount;
-        if (merged.addedCount > 0) {
-          const nextCursor = expansionCursorMap.get(category) ?? 0;
-          return {
-            items: merged.items,
-            addedCount: totalAdded,
-            hasMoreQueries: nextCursor < queries.length && merged.items.length < MAX_ARCHIVE_PER_CATEGORY,
-          };
-        }
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const cursor = expansionCursorMap.get(category) ?? 0;
+      if (cursor >= queries.length) {
+        break;
       }
-    } catch (err: any) {
-      console.warn(`[NewsArchive] Expansion warning for ${category}:`, err?.message || err);
-    }
-  }
+      const query = queries[cursor];
+      expansionCursorMap.set(category, cursor + 1);
 
-  const finalItems = newsCache.get(category)?.items || [];
-  const nextCursor = expansionCursorMap.get(category) ?? 0;
-  return {
-    items: finalItems,
-    addedCount: totalAdded,
-    hasMoreQueries: nextCursor < queries.length && finalItems.length < MAX_ARCHIVE_PER_CATEGORY,
-  };
+      const feedUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${isGhana ? "en-GH" : "en-US"}&gl=${isGhana ? "GH" : "US"}&ceid=${isGhana ? "GH:en" : "US:en"}`;
+
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const parsePromise = parser.parseURL(feedUrl);
+        parsePromise.catch(() => {});
+        const feed: any = await Promise.race([
+          parsePromise,
+          new Promise<never>((_, reject) => {
+            timerId = setTimeout(() => reject(new Error("Expansion timeout")), 6000);
+          }),
+        ]);
+        const items = (feed.items || []).map((item: any) => {
+          const rawTitle = String(item.title || "").trim();
+          let source = typeof item.source === "string" ? item.source : (item.source?._ || "");
+          let cleanTitle = rawTitle;
+          if (!source && rawTitle.includes(" - ")) {
+            const parts = rawTitle.split(" - ");
+            source = parts.pop() || "GlobalNews";
+            cleanTitle = parts.join(" - ").trim() || rawTitle;
+          }
+          source = String(source || "GlobalNews").trim();
+          const pubTime = item.pubDate ? new Date(item.pubDate) : null;
+          const timestamp = pubTime && !isNaN(pubTime.getTime()) ? pubTime.getTime() : Date.now();
+          const summary = cleanSummaryText(item.contentSnippet || item.content || "", 260);
+          return {
+            source,
+            time: pubTime && !isNaN(pubTime.getTime()) ? pubTime.toISOString() : "RECENT",
+            timestamp,
+            title: cleanTitle,
+            summary: summary && summary.toLowerCase() !== cleanTitle.toLowerCase()
+              ? summary
+              : `${cleanTitle} — Read the full report from ${source}.`,
+            likes: 0,
+            comments: 0,
+            image: null,
+            link: typeof item.link === "string" ? item.link.trim() : "",
+          };
+        });
+        if (items.length > 0) {
+          const merged = mergeArchiveItems(category, items, false, "append-stable");
+          totalAdded += merged.addedCount;
+          if (merged.addedCount > 0) {
+            const nextCursor = expansionCursorMap.get(category) ?? 0;
+            return {
+              items: merged.items,
+              addedCount: totalAdded,
+              hasMoreQueries: nextCursor < queries.length && merged.items.length < MAX_ARCHIVE_PER_CATEGORY,
+            };
+          }
+        }
+      } catch (err: any) {
+        console.warn(`[NewsArchive] Expansion warning for ${category}:`, err?.message || err);
+      } finally {
+        if (timerId) clearTimeout(timerId);
+      }
+    }
+
+    const finalItems = newsCache.get(category)?.items || [];
+    const nextCursor = expansionCursorMap.get(category) ?? 0;
+    return {
+      items: finalItems,
+      addedCount: totalAdded,
+      hasMoreQueries: nextCursor < queries.length && finalItems.length < MAX_ARCHIVE_PER_CATEGORY,
+    };
+  })();
+
+  inFlightNewsExpansions.set(category, job);
+  try {
+    return await job;
+  } finally {
+    inFlightNewsExpansions.delete(category);
+  }
 }
 
 async function fetchCategoryNewsFromFeeds(category: string): Promise<any[]> {

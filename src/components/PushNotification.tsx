@@ -272,6 +272,7 @@ export default function PushNotification({ newsItems = [], onArticleClick }: Pus
     const seen = readSeenTitles();
     const minScore = importantOnly ? 4 : 2;
     const candidates = newsItems
+      .slice(0, 20)
       .filter((item) => item.title && !seen.has(item.title))
       .map((item) => ({ item, score: scoreImportance(item) }))
       .filter(({ item, score }) => {

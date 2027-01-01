@@ -93,9 +93,23 @@ export default function App() {
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const loadingMoreRef = useRef(false);
   const autoScrollPausedRef = useRef(false);
+  const loadMoreSeqRef = useRef(0);
+  const activeCategoryRef = useRef(activeCategory);
+  const hasMoreNewsRef = useRef(hasMoreNews);
+  const isLoadingNewsRef = useRef(isLoadingNews);
   const serverOffsetRef = useRef<Record<string, number>>(
     initialCache?.items ? { [activeCategory]: initialCache.items.length } : {}
   );
+
+  useEffect(() => {
+    activeCategoryRef.current = activeCategory;
+  }, [activeCategory]);
+  useEffect(() => {
+    hasMoreNewsRef.current = hasMoreNews;
+  }, [hasMoreNews]);
+  useEffect(() => {
+    isLoadingNewsRef.current = isLoadingNews;
+  }, [isLoadingNews]);
 
   const [showDeferredWidgets, setShowDeferredWidgets] = useState(false);
   const [hasDriveJobs, setHasDriveJobs] = useState(() => {
@@ -198,6 +212,9 @@ export default function App() {
   }, []);
 
   const fetchRealtimeNews = useCallback(async (category: string = "Top Stories", forceRefresh = false) => {
+    loadMoreSeqRef.current++;
+    loadingMoreRef.current = false;
+    setIsLoadingMoreNews(false);
     const memCached = cachedNewsRef.current[category];
     const storageCached = !memCached ? readCachedNewsFromStorage(category) : null;
     const instantItems = memCached?.length ? memCached : storageCached?.items || null;
@@ -283,20 +300,26 @@ export default function App() {
 
   const loadMoreNews = useCallback(async (manual = false) => {
     if (!manual && autoScrollPausedRef.current) return;
-    if (loadingMoreRef.current || !hasMoreNews || isLoadingNews) return;
+    if (loadingMoreRef.current || !hasMoreNewsRef.current || isLoadingNewsRef.current) return;
     if (manual) {
       setLoadMoreError(null);
       autoScrollPausedRef.current = false;
     }
     loadingMoreRef.current = true;
+    const seq = ++loadMoreSeqRef.current;
     setIsLoadingMoreNews(true);
-    const cat = activeCategory;
-    const currentList = cachedNewsRef.current[cat] || newsItems;
+    const cat = activeCategoryRef.current;
+    const currentList = cachedNewsRef.current[cat] || [];
     const offset = serverOffsetRef.current[cat] ?? currentList.length;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 14000);
     try {
       const res = await fetch(
-        `/api/news?category=${encodeURIComponent(cat)}&offset=${offset}&limit=24&expand=1`
+        `/api/news?category=${encodeURIComponent(cat)}&offset=${offset}&limit=18&expand=1`,
+        { signal: controller.signal }
       );
+      clearTimeout(timeoutId);
+      if (seq !== loadMoreSeqRef.current || activeCategoryRef.current !== cat) return;
       if (res.status === 429) {
         autoScrollPausedRef.current = true;
         setLoadMoreError('Please wait a moment before loading more articles.');
@@ -304,6 +327,7 @@ export default function App() {
       }
       if (!res.ok) throw new Error(`Load more HTTP ${res.status}`);
       const batch = await res.json();
+      if (seq !== loadMoreSeqRef.current || activeCategoryRef.current !== cat) return;
       const serverHasMore = res.headers.get('X-Has-More') !== 'false';
       const nextOffsetHeader = parseInt(res.headers.get('X-Next-Offset') || '', 10);
       const batchLen = Array.isArray(batch) ? batch.length : 0;
@@ -311,7 +335,8 @@ export default function App() {
 
       let addedCount = 0;
       if (Array.isArray(batch) && batch.length > 0) {
-        const seen = new Set(currentList.map((x) => (x.link || x.title || '').toLowerCase()));
+        const latestList = cachedNewsRef.current[cat] || [];
+        const seen = new Set(latestList.map((x) => (x.link || x.title || '').toLowerCase()));
         const additions = batch.filter((x) => {
           const key = (x.link || x.title || '').toLowerCase();
           if (!key || seen.has(key)) return false;
@@ -320,7 +345,7 @@ export default function App() {
         });
         addedCount = additions.length;
         if (additions.length > 0) {
-          const merged = [...currentList, ...additions];
+          const merged = [...latestList, ...additions];
           cachedNewsRef.current[cat] = merged;
           setNewsItems(merged);
           setLoadMoreError(null);
@@ -335,26 +360,37 @@ export default function App() {
         // Pause auto-scroll to prevent blinking retry loops if upstream returned only duplicates
         autoScrollPausedRef.current = true;
       }
-    } catch (err) {
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      if (seq !== loadMoreSeqRef.current || activeCategoryRef.current !== cat) return;
       console.warn('Unable to load more articles right now:', err);
       autoScrollPausedRef.current = true;
-      setLoadMoreError('Could not load more articles right now. Tap to try again.');
+      setLoadMoreError(
+        err?.name === 'AbortError'
+          ? 'Connection is slow right now. Tap to try again.'
+          : 'Could not load more articles right now. Tap to try again.'
+      );
     } finally {
-      setIsLoadingMoreNews(false);
-      setTimeout(() => {
-        loadingMoreRef.current = false;
-      }, 450);
+      clearTimeout(timeoutId);
+      if (seq === loadMoreSeqRef.current) {
+        setIsLoadingMoreNews(false);
+        setTimeout(() => {
+          if (seq === loadMoreSeqRef.current) {
+            loadingMoreRef.current = false;
+          }
+        }, 450);
+      }
     }
-  }, [activeCategory, hasMoreNews, isLoadingNews, newsItems]);
+  }, []);
 
   useEffect(() => {
     fetchRealtimeNews(activeCategory, false);
   }, [activeCategory, fetchRealtimeNews]);
 
-  const handleArticleClick = (article: any) => {
+  const handleArticleClick = useCallback((article: any) => {
     setSelectedArticle(article);
     setCurrentView('article');
-  };
+  }, []);
 
   const handleExploreTopic = (topic: string) => {
     setSearchQuerySeed(topic);
